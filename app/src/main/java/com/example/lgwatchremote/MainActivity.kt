@@ -768,6 +768,12 @@ class MainActivity : Activity() {
         private val active = Paint(3).apply { style = Paint.Style.STROKE; strokeWidth = dp(10).toFloat(); strokeCap = Paint.Cap.ROUND; color = 0xff4da3ff.toInt() }
         private val label = Paint(3).apply { color = 0xffffffff.toInt(); textAlign = Paint.Align.CENTER; textSize = dp(27).toFloat(); typeface = android.graphics.Typeface.DEFAULT_BOLD }
         private val small = Paint(3).apply { color = 0xffb8c1ce.toInt(); textAlign = Paint.Align.CENTER; textSize = dp(11).toFloat() }
+        private val volLabel = Paint(3).apply {
+            color = 0xffb8c1ce.toInt()
+            textAlign = Paint.Align.CENTER
+            textSize = dp(12).toFloat()
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+        }
         private var value = 0
         private var isMuted = false
         fun setVolume(v: Int, mute: Boolean) { value = v.coerceIn(0, 100); isMuted = mute; invalidate() }
@@ -779,7 +785,7 @@ class MainActivity : Activity() {
             val rect = RectF(cx - radius, cy - radius, cx + radius, cy + radius)
             canvas.drawArc(rect, 150f, 240f, false, track)
             canvas.drawArc(rect, 150f, 240f * value / 100f, false, active)
-            canvas.drawText("VOL", cx, cy - dp(23), small.apply { textSize = dp(12).toFloat(); typeface = android.graphics.Typeface.DEFAULT_BOLD })
+            canvas.drawText("VOL", cx, cy - dp(23), volLabel)
             canvas.drawText(if (isMuted) "MUTED" else value.toString() + "%", cx, cy + dp(9), label)
             canvas.drawText("0", cx - radius * 0.78f, cy + radius * 0.48f, small)
             canvas.drawText("100", cx + radius * 0.78f, cy + radius * 0.48f, small)
