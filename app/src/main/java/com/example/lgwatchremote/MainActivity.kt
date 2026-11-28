@@ -15,6 +15,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.window.OnBackInvokedCallback
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -86,8 +87,15 @@ class MainActivity : Activity() {
             }.build()
     }
 
+    private val backCallback = OnBackInvokedCallback { navigateBack() }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback
+            )
+        }
         loadProfiles()
         showHome()
     }
@@ -139,6 +147,12 @@ class MainActivity : Activity() {
             saveProfiles()
         }
         while (profiles.size < 2) profiles.add(TvProfile(if (profiles.size == 0) "Back House C3" else "Front House C3"))
+        // User-confirmed Wi-Fi MAC for Back House C3. Store in profile preferences
+        // so ordinary APK updates do not require entering it again.
+        if (profiles[0].mac != "04:70:56:5B:65:32") {
+            profiles[0].mac = "04:70:56:5B:65:32"
+            saveProfiles()
+        }
     }
 
     private fun saveProfiles() {
@@ -170,6 +184,39 @@ class MainActivity : Activity() {
             }
             setOnClickListener { action() }
         }
+
+    private fun powerButton(action: () -> Unit, size: Int = 44): View {
+        return object : View(this) {
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xffff4b55.toInt()
+                style = Paint.Style.STROKE
+                strokeWidth = dp(2.6f).toFloat()
+                strokeCap = Paint.Cap.ROUND
+            }
+            init {
+                isClickable = true
+                isFocusable = true
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(0xff252a32.toInt())
+                    cornerRadius = dp(22).toFloat()
+                    setStroke(dp(1), 0xff454d59.toInt())
+                }
+                contentDescription = "Power"
+                setOnClickListener { action() }
+            }
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val cx = width / 2f
+                val cy = height / 2f + dp(2).toFloat()
+                val r = dp(10).toFloat()
+                canvas.drawArc(RectF(cx-r, cy-r, cx+r, cy+r),  fortyFive(), 270f, false, paint)
+                canvas.drawLine(cx, cy-r-dp(4), cx, cy+dp(1), paint)
+            }
+            private fun fortyFive() = 135f
+        }.apply {
+            layoutParams = ViewGroup.LayoutParams(dp(size), dp(size))
+        }
+    }
 
     private fun makeRoot(): LinearLayout {
         val outer = LinearLayout(this).apply {
@@ -224,9 +271,7 @@ class MainActivity : Activity() {
                     setStroke(dp(1), 0xff343b46.toInt())
                 }
             }
-            val wake = button("⏻", { wakeTv(index) }, 48).apply {
-                textSize = 25f
-                setTextColor(0xffff4b55.toInt())
+            val wake = powerButton({ wakeTv(index) }, 54).apply {
                 contentDescription = "Wake " + p.name
             }
             card.addView(wake, LinearLayout.LayoutParams(dp(54), dp(54)).apply { setMargins(dp(2), dp(2), dp(5), dp(2)) })
@@ -501,45 +546,67 @@ class MainActivity : Activity() {
     private fun showRemote(message: String) {
         currentScreen = "remote"; statusView = null
         val view = makeRoot()
-        addTitle(profiles[activeIndex].name, message)
-        val grid = android.widget.GridLayout(this).apply { columnCount = 3; rowCount = 3 }
-        fun cell(label: String, action: () -> Unit, height: Int = 53) {
-            val b = button(label, action, height).apply {
-                textSize = if (label == "OK") 16f else 21f
-                if (label == "OK") {
-                    background = android.graphics.drawable.GradientDrawable().apply {
-                        setColor(0xff343d4a.toInt()); cornerRadius = dp(30).toFloat()
-                        setStroke(dp(2), 0xff697789.toInt())
-                    }
+
+        // A clean five-button directional cluster. Empty grid positions are just
+        // spacing; they are not clickable controls.
+        val grid = android.widget.GridLayout(this).apply {
+            columnCount = 3
+            rowCount = 3
+            useDefaultMargins = false
+        }
+        fun padButton(label: String, action: () -> Unit, isCenter: Boolean = false) {
+            val b = button(label, action, if (isCenter) 56 else 49).apply {
+                textSize = if (isCenter) 15f else 23f
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(if (isCenter) 0xff3b4655.toInt() else 0xff202630.toInt())
+                    cornerRadius = dp(if (isCenter) 28 else 24).toFloat()
+                    setStroke(dp(if (isCenter) 2 else 1),
+                        if (isCenter) 0xff8293a8.toInt() else 0xff3b4655.toInt())
                 }
             }
             val lp = android.widget.GridLayout.LayoutParams().apply {
-                width = 0; this.height = dp(height)
+                width = 0
+                height = dp(if (isCenter) 56 else 49)
                 columnSpec = android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f)
                 setMargins(dp(3), dp(3), dp(3), dp(3))
             }
             grid.addView(b, lp)
         }
-        cell(" ", {}, 45); cell("▲", { key("UP") }); cell(" ", {}, 45)
-        cell("◀", { key("LEFT") }); cell("OK", { key("ENTER") }); cell("▶", { key("RIGHT") })
-        cell(" ", {}, 45); cell("▼", { key("DOWN") }); cell(" ", {}, 45)
+        fun gapCell() {
+            val v = View(this)
+            val lp = android.widget.GridLayout.LayoutParams().apply {
+                width = 0; height = dp(49)
+                columnSpec = android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f)
+                setMargins(dp(3), dp(3), dp(3), dp(3))
+            }
+            grid.addView(v, lp)
+        }
+        gapCell(); padButton("▲", { key("UP") }); gapCell()
+        padButton("◀", { key("LEFT") }); padButton("OK", { key("ENTER") }, true); padButton("▶", { key("RIGHT") })
+        gapCell(); padButton("▼", { key("DOWN") }); gapCell()
         root.addView(grid, LinearLayout.LayoutParams(-1, -2))
-        space(30)
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+
+        // Keep the core directional controls at the top; secondary actions sit
+        // farther down so they aren't hit accidentally on the small round display.
+        space(25)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
         val back = button("BACK", { key("BACK") }, 44)
         row.addView(back, LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
         val vol = button("VOLUME", { showVolume() }, 44)
         row.addView(vol, LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
-        val power = button("⏻", { command("ssap://system/turnOff") }, 44).apply {
-            textSize = 25f
-            setTextColor(0xffff4b55.toInt())
-            contentDescription = "Turn TV off"
-        }
-        row.addView(power, LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
+        row.addView(powerButton({ command("ssap://system/turnOff") }, 44),
+            LinearLayout.LayoutParams(dp(44), dp(44)).apply { setMargins(dp(2), 0, dp(2), 0) })
         root.addView(row)
-        space(4)
-        addButton("CHANGE TV", { ssap?.close(1000, "change TV"); pointer?.close(1000, "change TV"); showHome() }, 38)
-        addStatus("Scroll down for Back, Volume and Power")
+        space(5)
+        addStatus(message)
+        addButton("CHANGE TV", {
+            ssap?.close(1000, "change TV")
+            pointer?.close(1000, "change TV")
+            showHome()
+        }, 38)
         setContentView(view)
     }
 
@@ -553,7 +620,6 @@ class MainActivity : Activity() {
     private fun showVolume() {
         currentScreen = "volume"; statusView = null
         val view = makeRoot()
-        addTitle("VOLUME", profiles[activeIndex].name)
         volumeArc = VolumeArcView(this).apply { setVolume(currentVolume, muted) }
         root.addView(volumeArc, LinearLayout.LayoutParams(-1, dp(165)))
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
@@ -690,6 +756,9 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)
+        }
         ssap?.close(1000, "app closed"); pointer?.close(1000, "app closed")
         super.onDestroy()
     }
@@ -710,7 +779,8 @@ class MainActivity : Activity() {
             val rect = RectF(cx - radius, cy - radius, cx + radius, cy + radius)
             canvas.drawArc(rect, 150f, 240f, false, track)
             canvas.drawArc(rect, 150f, 240f * value / 100f, false, active)
-            canvas.drawText(if (isMuted) "MUTED" else value.toString() + "%", cx, cy - dp(2), label)
+            canvas.drawText("VOL", cx, cy - dp(23), small.apply { textSize = dp(12).toFloat(); typeface = android.graphics.Typeface.DEFAULT_BOLD })
+            canvas.drawText(if (isMuted) "MUTED" else value.toString() + "%", cx, cy + dp(9), label)
             canvas.drawText("0", cx - radius * 0.78f, cy + radius * 0.48f, small)
             canvas.drawText("100", cx + radius * 0.78f, cy + radius * 0.48f, small)
         }
