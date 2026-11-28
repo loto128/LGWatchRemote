@@ -5,7 +5,7 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
-    <application android:label="LG TV Remote" android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+    <application android:icon="@drawable/ic_launcher" android:roundIcon="@drawable/ic_launcher" android:label="LG TV Remote" android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:usesCleartextTraffic="true" android:supportsRtl="true">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
