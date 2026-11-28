@@ -228,6 +228,13 @@ class MainActivity : Activity() {
         profiles.forEachIndexed { i, p ->
             addButton(p.name + " • RENAME") { renameProfile(i) }
             addButton(if (p.ip.isBlank()) "Set IP / MAC for " + p.name else p.ip + " • EDIT") { editNetwork(i) }
+            if (p.ip.isNotBlank()) addButton("RE-PAIR " + p.name.uppercase()) {
+                // Drop the old client key so the TV shows a fresh approval prompt
+                // using the updated generic permissions manifest.
+                p.key = ""
+                saveProfiles()
+                connectTo(i)
+            }
             if (p.ip.isNotBlank()) addButton("FORGET " + p.name.uppercase()) {
                 p.ip = ""; p.mac = ""; p.key = ""; saveProfiles(); showHome()
             }
@@ -412,15 +419,26 @@ class MainActivity : Activity() {
     }
 
     private fun manifest(): JSONObject {
-        val perms = JSONArray().put("CONTROL_AUDIO").put("CONTROL_POWER")
-            .put("CONTROL_INPUT_TEXT").put("CONTROL_MOUSE_AND_KEYBOARD")
-            .put("READ_INSTALLED_APPS").put("LAUNCH").put("READ_CURRENT_CHANNEL")
-            .put("READ_TV_CURRENT_TIME").put("READ_NETWORK_STATE")
-        return JSONObject().put("manifestVersion", 1).put("appVersion", "1.0")
-            .put("signed", JSONObject().put("created", "20240101").put("appId", "com.example.lgwatchremote")
-                .put("vendorId", "com.example").put("localizedAppNames", JSONObject().put("", "LG Watch Remote"))
-                .put("localizedVendorNames", JSONObject().put("", "Independent"))
-                .put("permissions", perms).put("serial", "0000000000000"))
+        // Newer webOS firmware (43.00.92+) can register legacy signed manifests
+        // while silently withholding their elevated permissions. Use the generic
+        // unsigned manifest and request capabilities in its top-level permissions.
+        val perms = JSONArray().apply {
+            arrayOf(
+                "LAUNCH", "LAUNCH_WEBAPP", "APP_TO_APP", "CLOSE", "TEST_OPEN",
+                "TEST_PROTECTED", "CONTROL_AUDIO", "CONTROL_DISPLAY",
+                "CONTROL_INPUT_JOYSTICK", "CONTROL_INPUT_MEDIA_RECORDING",
+                "CONTROL_INPUT_MEDIA_PLAYBACK", "CONTROL_INPUT_TV", "CONTROL_POWER",
+                "CONTROL_TV_SCREEN", "READ_APP_STATUS", "READ_CURRENT_CHANNEL",
+                "READ_INPUT_DEVICE_LIST", "READ_NETWORK_STATE", "READ_RUNNING_APPS",
+                "READ_TV_CHANNEL_LIST", "WRITE_NOTIFICATION_TOAST", "READ_POWER_STATE",
+                "READ_COUNTRY_INFO", "CONTROL_INPUT_TEXT", "CONTROL_MOUSE_AND_KEYBOARD",
+                "READ_INSTALLED_APPS", "READ_SETTINGS", "READ_STORAGE_DEVICE_LIST"
+            ).forEach { put(it) }
+        }
+        return JSONObject()
+            .put("manifestVersion", 1)
+            .put("appVersion", "1.1")
+            .put("permissions", perms)
     }
 
     private fun requestPointer(ws: WebSocket) {
