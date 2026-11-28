@@ -25,6 +25,8 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
 import java.security.MessageDigest
 import java.security.cert.CertificateException
@@ -401,10 +403,12 @@ class MainActivity : Activity() {
                                 pendingPointerUrl = if (path.startsWith("ws")) path else "wss://" + tv.ip + ":3001" + path
                                 openPointer()
                             }
-                            val vol = payload?.optJSONObject("volumeStatus")
-                            if (vol != null) {
+                            // LG firmware may return volume fields directly in payload,
+                            // or nest them under volumeStatus. Accept both response shapes.
+                            val vol = payload?.optJSONObject("volumeStatus") ?: payload
+                            if (vol != null && (vol.has("volume") || vol.has("muteStatus") || vol.has("muted"))) {
                                 currentVolume = vol.optInt("volume", currentVolume).coerceIn(0, 100)
-                                muted = vol.optBoolean("muteStatus", muted)
+                                muted = vol.optBoolean("muteStatus", vol.optBoolean("muted", muted))
                                 runOnUiThread { volumeArc?.setVolume(currentVolume, muted) }
                             }
                         }
@@ -514,10 +518,15 @@ class MainActivity : Activity() {
     }
 
     private fun adjustVolume(delta: Int) {
-        currentVolume = (currentVolume + delta).coerceIn(0, 100)
+        if (delta == 0) return
+        val steps = kotlin.math.abs(delta).coerceAtMost(10)
+        currentVolume = (currentVolume + if (delta > 0) steps else -steps).coerceIn(0, 100)
         muted = false
         volumeArc?.setVolume(currentVolume, muted)
-        command("ssap://audio/setVolume", JSONObject().put("volume", currentVolume))
+        // The documented SSAP relative volume endpoints are more reliable across
+        // webOS versions than relying on absolute setVolume support.
+        val uri = if (delta > 0) "ssap://audio/volumeUp" else "ssap://audio/volumeDown"
+        repeat(steps) { command(uri) }
     }
 
     private fun toggleMute() {
@@ -530,7 +539,7 @@ class MainActivity : Activity() {
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (currentScreen == "volume" && event.action == MotionEvent.ACTION_SCROLL) {
             val delta = event.getAxisValue(MotionEvent.AXIS_SCROLL)
-            if (delta != 0f) { adjustVolume(if (delta > 0) 2 else -2); return true }
+            if (delta != 0f) { adjustVolume(if (delta > 0) -2 else 2); return true }
         }
         return super.onGenericMotionEvent(event)
     }
@@ -547,29 +556,69 @@ class MainActivity : Activity() {
     }
 
     private fun wakeTv() {
-        val mac = profiles.getOrNull(activeIndex)?.mac.orEmpty()
+        val index = activeIndex
+        val tv = profiles.getOrNull(index) ?: return
+        val mac = tv.mac.trim()
         val bytes = mac.split(":", "-").mapNotNull { it.toIntOrNull(16) }
         if (bytes.size != 6) {
-            setStatus("TV MAC was not discovered. Add it in TV Settings for Wake-on-LAN.")
+            setStatus("TV MAC is missing. Find it in TV Settings or your Deco app, then enter it in TV Settings.")
             showTvSettings()
             return
         }
         val packet = ByteArray(102)
         for (i in 0..5) packet[i] = 0xff.toByte()
         for (i in 0 until 16) for (j in 0..5) packet[6 + i * 6 + j] = bytes[j].toByte()
+
+        // Use the active Wi-Fi subnet's directed broadcast as well as the limited
+        // broadcast. Routers/mesh systems often handle these differently.
+        val destinations = linkedSetOf<InetAddress>()
+        destinations.add(InetAddress.getByName("255.255.255.255"))
+        try {
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val dhcp = wifi.dhcpInfo
+            if (dhcp.ipAddress != 0 && dhcp.netmask != 0) {
+                val b = dhcp.ipAddress or dhcp.netmask.inv()
+                destinations.add(InetAddress.getByAddress(byteArrayOf(
+                    (b and 0xff).toByte(), ((b shr 8) and 0xff).toByte(),
+                    ((b shr 16) and 0xff).toByte(), ((b shr 24) and 0xff).toByte()
+                )))
+            }
+        } catch (_: Exception) {}
+        // Unicast can help on networks that suppress broadcast forwarding, provided
+        // the router still has an ARP entry for the sleeping TV.
+        try { if (tv.ip.isNotBlank()) destinations.add(InetAddress.getByName(tv.ip)) } catch (_: Exception) {}
+
+        setStatus("Sending wake packets…")
         Thread {
             try {
                 DatagramSocket().use { socket ->
                     socket.broadcast = true
                     repeat(5) {
-                        socket.send(DatagramPacket(packet, packet.size, InetAddress.getByName("255.255.255.255"), 9))
+                        for (destination in destinations) {
+                            for (port in intArrayOf(9, 7)) {
+                                socket.send(DatagramPacket(packet, packet.size, destination, port))
+                            }
+                        }
                         Thread.sleep(350)
                     }
                 }
-                setStatus("Wake packet sent. Waiting for TV…")
-                Thread.sleep(7000)
-                connectTo(activeIndex)
-            } catch (e: Exception) { setStatus("Wake-up failed: " + (e.message ?: "network error")) }
+                setStatus("Wake sent. Waiting up to 30 seconds for TV…")
+                var ready = false
+                val deadline = System.currentTimeMillis() + 30000
+                while (System.currentTimeMillis() < deadline && !ready) {
+                    try {
+                        Socket().use { probe ->
+                            probe.connect(InetSocketAddress(tv.ip, 3001), 900)
+                            ready = true
+                        }
+                    } catch (_: Exception) {}
+                    if (!ready) Thread.sleep(1500)
+                }
+                if (ready) runOnUiThread { connectTo(index) }
+                else setStatus("No response yet. Check TV On With Mobile / Turn on via Wi-Fi and the TV MAC address.")
+            } catch (e: Exception) {
+                setStatus("Wake-up failed: " + (e.message ?: "network error"))
+            }
         }.start()
     }
 
