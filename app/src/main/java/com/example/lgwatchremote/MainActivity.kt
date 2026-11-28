@@ -92,8 +92,7 @@ class MainActivity : Activity() {
         showHome()
     }
 
-    @Suppress("DEPRECATION")
-    override fun onBackPressed() {
+    private fun navigateBack() {
         when (currentScreen) {
             "volume" -> showRemote("Connected to " + profiles[activeIndex].name)
             "remote" -> {
@@ -106,8 +105,19 @@ class MainActivity : Activity() {
                 pointer?.close(1000, "back")
                 showHome()
             }
-            else -> super.onBackPressed()
+            else -> finish()
         }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() = navigateBack()
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP) {
+            navigateBack()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     private fun loadProfiles() {
@@ -207,28 +217,29 @@ class MainActivity : Activity() {
         addTitle("LG TV REMOTE", "Choose a television")
         profiles.forEachIndexed { index, p ->
             val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-                setPadding(dp(6), dp(5), dp(6), dp(5))
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(5), dp(5), dp(5), dp(5))
                 background = android.graphics.drawable.GradientDrawable().apply {
                     setColor(0xff171b22.toInt()); cornerRadius = dp(18).toFloat()
                     setStroke(dp(1), 0xff343b46.toInt())
                 }
             }
-            card.addView(text(p.name, 14f, true), LinearLayout.LayoutParams(-1, -2))
-            val state = if (p.ip.isBlank()) "Not paired yet" else "Saved TV • " + p.ip
-            card.addView(text(state, 10f), LinearLayout.LayoutParams(-1, -2))
-            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-            val connectLabel = if (p.ip.isBlank()) "FIND TV" else "CONNECT"
-            val connect = button(connectLabel) {
-                if (p.ip.isBlank()) showDiscovery(index) else connectTo(index)
+            val wake = button("⏻", { wakeTv(index) }, 48).apply {
+                textSize = 25f
+                setTextColor(0xffff4b55.toInt())
+                contentDescription = "Wake " + p.name
             }
-            actions.addView(connect, LinearLayout.LayoutParams(0, dp(42), 1f).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) })
-            val wake = button("WAKE") { wakeTv(index) }
-            actions.addView(wake, LinearLayout.LayoutParams(0, dp(42), 1f).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) })
-            val rename = button("RENAME") { renameProfile(index) }
-            actions.addView(rename, LinearLayout.LayoutParams(0, dp(42), 1f).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) })
-            card.addView(actions)
-            val lp = LinearLayout.LayoutParams(-1, -2); lp.setMargins(dp(2), dp(4), dp(2), dp(4))
+            card.addView(wake, LinearLayout.LayoutParams(dp(54), dp(54)).apply { setMargins(dp(2), dp(2), dp(5), dp(2)) })
+            val details = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL
+                isClickable = true; isFocusable = true
+                setOnClickListener { if (p.ip.isBlank()) showDiscovery(index) else connectTo(index) }
+            }
+            details.addView(text(p.name, 14f, true), LinearLayout.LayoutParams(-1, -2))
+            val state = if (p.ip.isBlank()) "Tap to find and pair" else "Tap to connect"
+            details.addView(text(state, 10f), LinearLayout.LayoutParams(-1, -2))
+            card.addView(details, LinearLayout.LayoutParams(0, dp(60), 1f))
+            val lp = LinearLayout.LayoutParams(-1, -2); lp.setMargins(dp(2), dp(5), dp(2), dp(5))
             root.addView(card, lp)
         }
         addButton("FIND / PAIR A TV", { showDiscovery(if (profiles[0].ip.isBlank()) 0 else 1) }, 44)
@@ -492,28 +503,43 @@ class MainActivity : Activity() {
         val view = makeRoot()
         addTitle(profiles[activeIndex].name, message)
         val grid = android.widget.GridLayout(this).apply { columnCount = 3; rowCount = 3 }
-        fun cell(label: String, action: () -> Unit) {
-            val b = button(label, action, 46)
+        fun cell(label: String, action: () -> Unit, height: Int = 53) {
+            val b = button(label, action, height).apply {
+                textSize = if (label == "OK") 16f else 21f
+                if (label == "OK") {
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        setColor(0xff343d4a.toInt()); cornerRadius = dp(30).toFloat()
+                        setStroke(dp(2), 0xff697789.toInt())
+                    }
+                }
+            }
             val lp = android.widget.GridLayout.LayoutParams().apply {
-                width = 0; height = dp(47)
+                width = 0; this.height = dp(height)
                 columnSpec = android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f)
-                setMargins(dp(2), dp(2), dp(2), dp(2))
+                setMargins(dp(3), dp(3), dp(3), dp(3))
             }
             grid.addView(b, lp)
         }
-        cell(" ", {}) ; cell("▲") { key("UP") }; cell("⌂") { key("HOME") }
+        cell(" ", {}, 45); cell("▲") { key("UP") }; cell(" ", {}, 45)
         cell("◀") { key("LEFT") }; cell("OK") { key("ENTER") }; cell("▶") { key("RIGHT") }
-        cell("BACK") { key("BACK") }; cell("▼") { key("DOWN") }; cell(" ") {}
+        cell(" ", {}, 45); cell("▼") { key("DOWN") }; cell(" ", {}, 45)
         root.addView(grid, LinearLayout.LayoutParams(-1, -2))
-        space(4)
+        space(30)
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        val back = button("BACK", { key("BACK") }, 44)
+        row.addView(back, LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
         val vol = button("VOLUME", { showVolume() }, 44)
         row.addView(vol, LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
-        val power = button("POWER", { powerMenu() }, 44)
+        val power = button("⏻", { command("ssap://system/turnOff") }, 44).apply {
+            textSize = 25f
+            setTextColor(0xffff4b55.toInt())
+            contentDescription = "Turn TV off"
+        }
         row.addView(power, LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
         root.addView(row)
+        space(4)
         addButton("CHANGE TV", { ssap?.close(1000, "change TV"); pointer?.close(1000, "change TV"); showHome() }, 38)
-        addStatus("Turn on: hold POWER for options")
+        addStatus("Scroll down for Back, Volume and Power")
         setContentView(view)
     }
 
@@ -650,7 +676,12 @@ class MainActivity : Activity() {
                     } catch (_: Exception) {}
                     if (!ready) Thread.sleep(1500)
                 }
-                if (ready) runOnUiThread { connectTo(index) }
+                if (ready) {
+                    // Port 3001 can start accepting TCP before webOS has finished
+                    // restoring its remote-control service from standby.
+                    Thread.sleep(5500)
+                    runOnUiThread { connectTo(index) }
+                }
                 else setStatus("No response yet. Check TV On With Mobile / Turn on via Wi-Fi and the TV MAC address.")
             } catch (e: Exception) {
                 setStatus("Wake-up failed: " + (e.message ?: "network error"))
