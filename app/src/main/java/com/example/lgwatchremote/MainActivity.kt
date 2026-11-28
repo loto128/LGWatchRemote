@@ -520,9 +520,9 @@ class MainActivity : Activity() {
             }
             grid.addView(b, lp)
         }
-        cell(" ", {}, 45); cell("▲") { key("UP") }; cell(" ", {}, 45)
-        cell("◀") { key("LEFT") }; cell("OK") { key("ENTER") }; cell("▶") { key("RIGHT") }
-        cell(" ", {}, 45); cell("▼") { key("DOWN") }; cell(" ", {}, 45)
+        cell(" ", {}, 45); cell("▲", { key("UP") }); cell(" ", {}, 45)
+        cell("◀", { key("LEFT") }); cell("OK", { key("ENTER") }); cell("▶", { key("RIGHT") })
+        cell(" ", {}, 45); cell("▼", { key("DOWN") }); cell(" ", {}, 45)
         root.addView(grid, LinearLayout.LayoutParams(-1, -2))
         space(30)
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
