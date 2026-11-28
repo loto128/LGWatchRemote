@@ -123,7 +123,9 @@ class MainActivity : Activity() {
             setPadding(dp(5), dp(5), dp(5), dp(5))
         }
 
-    private fun button(s: String, action: () -> Unit, height: Int = 46): TextView =
+    private fun button(s: String, action: () -> Unit): TextView = button(s, action, 46)
+
+    private fun button(s: String, action: () -> Unit, height: Int): TextView =
         TextView(this).apply {
             text = s; textSize = 14f; setTextColor(0xffffffff.toInt())
             gravity = Gravity.CENTER; setPadding(dp(5), dp(7), dp(5), dp(7))
@@ -159,7 +161,11 @@ class MainActivity : Activity() {
         space(5)
     }
     private fun space(h: Int) { root.addView(View(this), LinearLayout.LayoutParams(1, dp(h))) }
-    private fun addButton(label: String, action: () -> Unit, height: Int = 46, weight: Float = 0f) {
+    private fun addButton(label: String, action: () -> Unit) = addButton(label, action, 46, 0f)
+
+    private fun addButton(label: String, action: () -> Unit, height: Int) = addButton(label, action, height, 0f)
+
+    private fun addButton(label: String, action: () -> Unit, height: Int, weight: Float) {
         val lp = LinearLayout.LayoutParams(if (weight > 0f) 0 else -1, dp(height))
         if (weight > 0f) lp.weight = weight
         lp.setMargins(dp(2), dp(3), dp(2), dp(3))
@@ -566,7 +572,7 @@ class MainActivity : Activity() {
             super.onDraw(canvas)
             val cx = width / 2f
             val cy = height * 0.68f
-            val radius = (width.coerceAtMost(height * 1.7f) / 2f) - dp(17)
+            val radius = (width.coerceAtMost((height * 1.7f).toInt()) / 2f) - dp(17)
             val rect = RectF(cx - radius, cy - radius, cx + radius, cy + radius)
             canvas.drawArc(rect, 150f, 240f, false, track)
             canvas.drawArc(rect, 150f, 240f * value / 100f, false, active)
