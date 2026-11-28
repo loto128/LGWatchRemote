@@ -190,7 +190,7 @@ class MainActivity : Activity() {
             private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = 0xffff4b55.toInt()
                 style = Paint.Style.STROKE
-                strokeWidth = dp(2.6f).toFloat()
+                strokeWidth = dp(3).toFloat()
                 strokeCap = Paint.Cap.ROUND
             }
             init {
