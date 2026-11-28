@@ -15,7 +15,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.window.OnBackInvokedCallback
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -87,15 +86,8 @@ class MainActivity : Activity() {
             }.build()
     }
 
-    private val backCallback = OnBackInvokedCallback { navigateBack() }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
-            onBackInvokedDispatcher.registerOnBackInvokedCallback(
-                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback
-            )
-        }
         loadProfiles()
         showHome()
     }
@@ -119,14 +111,6 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() = navigateBack()
-
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP) {
-            navigateBack()
-            return true
-        }
-        return super.dispatchKeyEvent(event)
-    }
 
     private fun loadProfiles() {
         profiles.clear()
@@ -547,26 +531,31 @@ class MainActivity : Activity() {
         currentScreen = "remote"; statusView = null
         val view = makeRoot()
 
-        // A clean five-button directional cluster. Empty grid positions are just
-        // spacing; they are not clickable controls.
+        // Move the control cluster down within the round display's usable area.
+        val topOffsetPx = (resources.displayMetrics.heightPixels * 0.12f).toInt()
+        root.addView(View(this), LinearLayout.LayoutParams(1, topOffsetPx))
+
+        // Five equal-size directional controls with a centered OK button.
         val grid = android.widget.GridLayout(this).apply {
             columnCount = 3
             rowCount = 3
             useDefaultMargins = false
         }
-        fun padButton(label: String, action: () -> Unit, isCenter: Boolean = false) {
-            val b = button(label, action, if (isCenter) 56 else 49).apply {
-                textSize = if (isCenter) 15f else 23f
+        fun padButton(label: String, action: () -> Unit) {
+            val b = button(label, action, 50).apply {
+                textSize = 21f
+                gravity = Gravity.CENTER
+                setPadding(0, 0, 0, 0)
                 background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(if (isCenter) 0xff3b4655.toInt() else 0xff202630.toInt())
-                    cornerRadius = dp(if (isCenter) 28 else 24).toFloat()
-                    setStroke(dp(if (isCenter) 2 else 1),
-                        if (isCenter) 0xff8293a8.toInt() else 0xff3b4655.toInt())
+                    setColor(if (label == "OK") 0xff3b4655.toInt() else 0xff202630.toInt())
+                    cornerRadius = dp(25).toFloat()
+                    setStroke(dp(if (label == "OK") 2 else 1),
+                        if (label == "OK") 0xff8293a8.toInt() else 0xff3b4655.toInt())
                 }
             }
             val lp = android.widget.GridLayout.LayoutParams().apply {
                 width = 0
-                height = dp(if (isCenter) 56 else 49)
+                height = dp(50)
                 columnSpec = android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f)
                 setMargins(dp(3), dp(3), dp(3), dp(3))
             }
@@ -575,38 +564,49 @@ class MainActivity : Activity() {
         fun gapCell() {
             val v = View(this)
             val lp = android.widget.GridLayout.LayoutParams().apply {
-                width = 0; height = dp(49)
+                width = 0; height = dp(50)
                 columnSpec = android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f)
                 setMargins(dp(3), dp(3), dp(3), dp(3))
             }
             grid.addView(v, lp)
         }
         gapCell(); padButton("▲", { key("UP") }); gapCell()
-        padButton("◀", { key("LEFT") }); padButton("OK", { key("ENTER") }, true); padButton("▶", { key("RIGHT") })
+        padButton("◀", { key("LEFT") }); padButton("OK", { key("ENTER") }); padButton("▶", { key("RIGHT") })
         gapCell(); padButton("▼", { key("DOWN") }); gapCell()
         root.addView(grid, LinearLayout.LayoutParams(-1, -2))
 
-        // Keep the core directional controls at the top; secondary actions sit
-        // farther down so they aren't hit accidentally on the small round display.
-        space(25)
-        val row = LinearLayout(this).apply {
+        space(24)
+        val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        val back = button("BACK", { key("BACK") }, 44)
-        row.addView(back, LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
-        val vol = button("VOLUME", { showVolume() }, 44)
-        row.addView(vol, LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
-        row.addView(powerButton({ command("ssap://system/turnOff") }, 44),
-            LinearLayout.LayoutParams(dp(44), dp(44)).apply { setMargins(dp(2), 0, dp(2), 0) })
-        root.addView(row)
+        fun actionButton(label: String, action: () -> Unit) {
+            actions.addView(button(label, action, 42),
+                LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                    setMargins(dp(2), 0, dp(2), 0)
+                })
+        }
+        actionButton("BACK", { key("BACK") })
+        actionButton("HOME", { key("HOME") })
+        actionButton("VOLUME", { showVolume() })
+        root.addView(actions)
+
         space(5)
         addStatus(message)
-        addButton("CHANGE TV", {
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        bottom.addView(powerButton({ command("ssap://system/turnOff") }, 42),
+            LinearLayout.LayoutParams(dp(42), dp(42)).apply { setMargins(dp(2), 0, dp(4), 0) })
+        bottom.addView(button("CHANGE TV", {
             ssap?.close(1000, "change TV")
             pointer?.close(1000, "change TV")
             showHome()
-        }, 38)
+        }, 42), LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+            setMargins(dp(4), 0, dp(2), 0)
+        })
+        root.addView(bottom)
         setContentView(view)
     }
 
@@ -622,6 +622,7 @@ class MainActivity : Activity() {
         val view = makeRoot()
         volumeArc = VolumeArcView(this).apply { setVolume(currentVolume, muted) }
         root.addView(volumeArc, LinearLayout.LayoutParams(-1, dp(165)))
+        space(12)
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         row.addView(button("−", { adjustVolume(-2) }, 54), LinearLayout.LayoutParams(0, dp(54), 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
         row.addView(button("+", { adjustVolume(2) }, 54), LinearLayout.LayoutParams(0, dp(54), 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
@@ -756,9 +757,6 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
-            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)
-        }
         ssap?.close(1000, "app closed"); pointer?.close(1000, "app closed")
         super.onDestroy()
     }
@@ -780,7 +778,7 @@ class MainActivity : Activity() {
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val cx = width / 2f
-            val cy = height * 0.68f
+            val cy = height * 0.48f
             val radius = (width.coerceAtMost((height * 1.7f).toInt()) / 2f) - dp(17)
             val rect = RectF(cx - radius, cy - radius, cx + radius, cy + radius)
             canvas.drawArc(rect, 150f, 240f, false, track)
