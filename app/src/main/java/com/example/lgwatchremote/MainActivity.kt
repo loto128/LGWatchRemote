@@ -562,7 +562,7 @@ class MainActivity : Activity() {
         muted = !muted
         volumeArc?.setVolume(currentVolume, muted)
         command("ssap://audio/setMute", JSONObject().put("mute", muted))
-        mainHandler.postDelayed({ command("ssap://audio/getVolume") }, 300)
+        if (currentScreen == "volume") showVolume()
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
