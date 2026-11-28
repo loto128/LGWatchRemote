@@ -201,6 +201,8 @@ class MainActivity : Activity() {
                 if (p.ip.isBlank()) showDiscovery(index) else connectTo(index)
             }
             actions.addView(connect, LinearLayout.LayoutParams(0, dp(42), 1f).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) })
+            val wake = button("WAKE") { wakeTv(index) }
+            actions.addView(wake, LinearLayout.LayoutParams(0, dp(42), 1f).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) })
             val rename = button("RENAME") { renameProfile(index) }
             actions.addView(rename, LinearLayout.LayoutParams(0, dp(42), 1f).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) })
             card.addView(actions)
@@ -555,9 +557,12 @@ class MainActivity : Activity() {
             .put("uri", uri).put("payload", payload).toString())
     }
 
-    private fun wakeTv() {
-        val index = activeIndex
-        val tv = profiles.getOrNull(index) ?: return
+    private fun wakeTv() = wakeTv(activeIndex)
+
+    private fun wakeTv(index: Int) {
+        if (index !in profiles.indices) return
+        activeIndex = index
+        val tv = profiles[index]
         val mac = tv.mac.trim()
         val bytes = mac.split(":", "-").mapNotNull { it.toIntOrNull(16) }
         if (bytes.size != 6) {
