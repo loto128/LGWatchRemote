@@ -8,6 +8,8 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.net.wifi.WifiManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
@@ -47,6 +49,8 @@ class MainActivity : Activity() {
     private var activeIndex = -1
     private var currentScreen = "home"
     private var currentVolume = 0
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var volumeQueryRunnable: Runnable? = null
     private var muted = false
     private var ssap: WebSocket? = null
     private var pointer: WebSocket? = null
@@ -86,6 +90,24 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         loadProfiles()
         showHome()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        when (currentScreen) {
+            "volume" -> showRemote("Connected to " + profiles[activeIndex].name)
+            "remote" -> {
+                ssap?.close(1000, "back to TV list")
+                pointer?.close(1000, "back to TV list")
+                showHome()
+            }
+            "settings", "discovery", "connecting" -> {
+                ssap?.close(1000, "back")
+                pointer?.close(1000, "back")
+                showHome()
+            }
+            else -> super.onBackPressed()
+        }
     }
 
     private fun loadProfiles() {
@@ -522,20 +544,25 @@ class MainActivity : Activity() {
     private fun adjustVolume(delta: Int) {
         if (delta == 0) return
         val steps = kotlin.math.abs(delta).coerceAtMost(10)
-        currentVolume = (currentVolume + if (delta > 0) steps else -steps).coerceIn(0, 100)
         muted = false
+        // Keep the displayed value tied to the TV's reported volume, not a local
+        // estimate. Relative volume commands can be rounded, ignored at the limits,
+        // or adjusted by another remote while this screen is open.
         volumeArc?.setVolume(currentVolume, muted)
-        // The documented SSAP relative volume endpoints are more reliable across
-        // webOS versions than relying on absolute setVolume support.
         val uri = if (delta > 0) "ssap://audio/volumeUp" else "ssap://audio/volumeDown"
         repeat(steps) { command(uri) }
+        volumeQueryRunnable?.let { mainHandler.removeCallbacks(it) }
+        volumeQueryRunnable = Runnable {
+            command("ssap://audio/getVolume")
+        }
+        mainHandler.postDelayed(volumeQueryRunnable!!, 300)
     }
 
     private fun toggleMute() {
         muted = !muted
         volumeArc?.setVolume(currentVolume, muted)
         command("ssap://audio/setMute", JSONObject().put("mute", muted))
-        if (currentScreen == "volume") showVolume()
+        mainHandler.postDelayed({ command("ssap://audio/getVolume") }, 300)
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
@@ -566,8 +593,12 @@ class MainActivity : Activity() {
         val mac = tv.mac.trim()
         val bytes = mac.split(":", "-").mapNotNull { it.toIntOrNull(16) }
         if (bytes.size != 6) {
-            setStatus("TV MAC is missing. Find it in TV Settings or your Deco app, then enter it in TV Settings.")
-            showTvSettings()
+            AlertDialog.Builder(this)
+                .setTitle("TV MAC address needed")
+                .setMessage("Wake-on-LAN needs this TV's Wi-Fi MAC address. In the TP-Link Deco app, open this TV (LGwebOSTV), copy its MAC address, then enter it under TV Settings.")
+                .setPositiveButton("ENTER MAC") { _, _ -> editNetwork(index) }
+                .setNegativeButton("Cancel", null)
+                .show()
             return
         }
         val packet = ByteArray(102)
