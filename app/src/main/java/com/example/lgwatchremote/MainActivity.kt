@@ -1,106 +1,367 @@
 package com.example.lgwatchremote
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.net.wifi.WifiManager
 import android.os.Bundle
-import android.graphics.Color
-import android.view.Gravity
-import android.view.View
-import android.widget.*
 import android.text.InputType
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import okhttp3.*
-import okio.ByteString
-import org.json.JSONObject
 import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.HttpURLConnection
 import java.net.InetAddress
-import java.security.SecureRandom
+import java.net.URL
+import java.security.MessageDigest
+import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import javax.net.ssl.*
 
+private data class TvProfile(
+    var name: String,
+    var ip: String = "",
+    var mac: String = "",
+    var key: String = ""
+)
+private data class FoundTv(val ip: String, val name: String)
+
 class MainActivity : Activity() {
-    private val prefs by lazy { getSharedPreferences("tv", MODE_PRIVATE) }
-    private val client by lazy { OkHttpClient.Builder().sslSocketFactory(trustAllSocketFactory(), trustAllManager())
-        .hostnameVerifier { _, _ -> true }.build() }
+    private val prefs by lazy { getSharedPreferences("lg_remote", MODE_PRIVATE) }
+    private val profiles = mutableListOf<TvProfile>()
+    private var activeIndex = -1
+    private var currentScreen = "home"
+    private var currentVolume = 0
+    private var muted = false
     private var ssap: WebSocket? = null
     private var pointer: WebSocket? = null
     private var pendingPointerUrl: String? = null
-    private lateinit var status: TextView
-    private lateinit var ip: EditText
-    private lateinit var mac: EditText
-    private lateinit var root: LinearLayout
     private var requestId = 0
+    private var statusView: TextView? = null
+    private var volumeArc: VolumeArcView? = null
+    private lateinit var root: LinearLayout
+    private val client: OkHttpClient by lazy {
+        val trustManager = object : X509TrustManager {
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                if (chain.isEmpty()) throw CertificateException("TV did not provide a certificate")
+            }
+        }
+        val socketFactory = SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf(trustManager), null)
+        }.socketFactory
+        OkHttpClient.Builder().sslSocketFactory(socketFactory, trustManager)
+            .hostnameVerifier { host, session ->
+                try {
+                    val cert = session.peerCertificates.firstOrNull() as? X509Certificate ?: return@hostnameVerifier false
+                    val digest = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+                        .joinToString("") { "%02x".format(it) }
+                    val key = "cert_" + host
+                    val saved = prefs.getString(key, null)
+                    if (saved == null) {
+                        prefs.edit().putString(key, digest).apply()
+                        true
+                    } else saved == digest
+                } catch (_: Exception) { false }
+            }.build()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        showSetup()
+        loadProfiles()
+        showHome()
     }
 
-    private fun base(): LinearLayout {
-        val l = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(12, 12, 12, 12)
-            setBackgroundColor(Color.BLACK)
+    private fun loadProfiles() {
+        profiles.clear()
+        val raw = prefs.getString("profiles", null)
+        if (raw != null) {
+            try {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    profiles.add(TvProfile(o.optString("name"), o.optString("ip"),
+                        o.optString("mac"), o.optString("key")))
+                }
+            } catch (_: Exception) { profiles.clear() }
         }
-        return l
+        if (profiles.isEmpty()) {
+            profiles.add(TvProfile("Back House C3"))
+            profiles.add(TvProfile("Front House C3"))
+            saveProfiles()
+        }
+        while (profiles.size < 2) profiles.add(TvProfile(if (profiles.size == 0) "Back House C3" else "Front House C3"))
     }
 
-    private fun text(s: String, size: Float = 14f) = TextView(this).apply {
-        text = s; textSize = size; setTextColor(Color.WHITE); gravity = Gravity.CENTER
-        setPadding(3, 5, 3, 5)
+    private fun saveProfiles() {
+        val arr = JSONArray()
+        profiles.forEach { p ->
+            arr.put(JSONObject().put("name", p.name).put("ip", p.ip).put("mac", p.mac).put("key", p.key))
+        }
+        prefs.edit().putString("profiles", arr.toString()).apply()
     }
 
-    private fun button(s: String, action: () -> Unit): Button = Button(this).apply {
-        text = s; textSize = 12f; setOnClickListener { action() }
-    }
-
-    private fun field(hint: String, value: String, type: Int = InputType.TYPE_CLASS_TEXT) =
-        EditText(this).apply {
-            this.hint = hint; setText(value); inputType = type; textSize = 13f
-            setSingleLine(true); setTextColor(Color.WHITE); setHintTextColor(0xffaaaaaa.toInt())
+    private fun dp(v: Int) = (v * resources.displayMetrics.density + 0.5f).toInt()
+    private fun text(s: String, size: Float = 14f, bold: Boolean = false): TextView =
+        TextView(this).apply {
+            text = s; textSize = size; setTextColor(0xfff5f5f5.toInt())
+            gravity = Gravity.CENTER; if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(5), dp(5), dp(5), dp(5))
         }
 
-    private fun showSetup() {
-        root = base()
-        root.addView(text("LG C3 WATCH REMOTE", 17f))
-        ip = field("TV IP address", prefs.getString("ip", "") ?: "")
-        mac = field("TV MAC address (AA:BB:CC:DD:EE:FF)", prefs.getString("mac", "") ?: "")
-        root.addView(ip); root.addView(mac)
-        root.addView(button("SAVE & CONNECT") {
-            prefs.edit().putString("ip", ip.text.toString().trim())
-                .putString("mac", mac.text.toString().trim()).apply()
-            connect()
-        })
-        root.addView(button("FORGET PAIRING") { prefs.edit().remove("key").apply(); setStatus("Pairing key cleared") })
-        status = text("Enter the TV's IP and MAC address.")
-        root.addView(status)
-        setContentView(root)
+    private fun button(s: String, action: () -> Unit, height: Int = 46): TextView =
+        TextView(this).apply {
+            text = s; textSize = 14f; setTextColor(0xffffffff.toInt())
+            gravity = Gravity.CENTER; setPadding(dp(5), dp(7), dp(5), dp(7))
+            minHeight = dp(height); isClickable = true; isFocusable = true
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xff252a32.toInt()); cornerRadius = dp(22).toFloat()
+                setStroke(dp(1), 0xff454d59.toInt())
+            }
+            setOnClickListener { action() }
+        }
+
+    private fun makeRoot(): LinearLayout {
+        val outer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            setBackgroundColor(0xff090b0f.toInt()); setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            clipToPadding = false
+            setPadding(0, dp(3), 0, dp(8))
+        }
+        root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+        }
+        scroll.addView(root, ViewGroup.LayoutParams(-1, -2))
+        outer.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        return outer
     }
 
-    private fun setStatus(s: String) {
-        runOnUiThread { if (::status.isInitialized) status.text = s }
+    private fun addTitle(title: String, subtitle: String? = null) {
+        root.addView(text(title, 18f, true), LinearLayout.LayoutParams(-1, -2))
+        if (subtitle != null) root.addView(text(subtitle, 11f), LinearLayout.LayoutParams(-1, -2))
+        space(5)
+    }
+    private fun space(h: Int) { root.addView(View(this), LinearLayout.LayoutParams(1, dp(h))) }
+    private fun addButton(label: String, action: () -> Unit, height: Int = 46, weight: Float = 0f) {
+        val lp = LinearLayout.LayoutParams(if (weight > 0f) 0 else -1, dp(height))
+        if (weight > 0f) lp.weight = weight
+        lp.setMargins(dp(2), dp(3), dp(2), dp(3))
+        root.addView(button(label, action, height), lp)
+    }
+    private fun addStatus(s: String) {
+        statusView = text(s, 10f)
+        root.addView(statusView, LinearLayout.LayoutParams(-1, -2))
+    }
+    private fun setStatus(s: String) { runOnUiThread { statusView?.text = s } }
+
+    private fun showHome() {
+        currentScreen = "home"; statusView = null
+        val view = makeRoot()
+        addTitle("LG TV REMOTE", "Choose a television")
+        profiles.forEachIndexed { index, p ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                setPadding(dp(6), dp(5), dp(6), dp(5))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(0xff171b22.toInt()); cornerRadius = dp(18).toFloat()
+                    setStroke(dp(1), 0xff343b46.toInt())
+                }
+            }
+            card.addView(text(p.name, 14f, true), LinearLayout.LayoutParams(-1, -2))
+            val state = if (p.ip.isBlank()) "Not paired yet" else "Saved TV • " + p.ip
+            card.addView(text(state, 10f), LinearLayout.LayoutParams(-1, -2))
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+            val connectLabel = if (p.ip.isBlank()) "FIND TV" else "CONNECT"
+            val connect = button(connectLabel) {
+                if (p.ip.isBlank()) showDiscovery(index) else connectTo(index)
+            }
+            actions.addView(connect, LinearLayout.LayoutParams(0, dp(42), 1f).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) })
+            val rename = button("RENAME") { renameProfile(index) }
+            actions.addView(rename, LinearLayout.LayoutParams(0, dp(42), 1f).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) })
+            card.addView(actions)
+            val lp = LinearLayout.LayoutParams(-1, -2); lp.setMargins(dp(2), dp(4), dp(2), dp(4))
+            root.addView(card, lp)
+        }
+        addButton("FIND / PAIR A TV", { showDiscovery(if (profiles[0].ip.isBlank()) 0 else 1) }, 44)
+        addButton("TV SETTINGS", { showTvSettings() }, 40)
+        addStatus("First-time pairing asks you to approve the connection on the TV.")
+        setContentView(view)
     }
 
-    private fun connect() {
-        val host = prefs.getString("ip", "") ?: ""
-        if (host.isBlank()) { setStatus("Enter the TV IP first"); return }
-        setStatus("Connecting to $host…")
-        val request = Request.Builder().url("wss://$host:3001").build()
-        ssap?.close(1000, "reconnect")
+    private fun renameProfile(index: Int) {
+        val input = EditText(this).apply { setText(profiles[index].name); selectAll() }
+        AlertDialog.Builder(this).setTitle("Rename TV").setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                profiles[index].name = input.text.toString().trim().ifBlank { if (index == 0) "Back House C3" else "Front House C3" }
+                saveProfiles(); showHome()
+            }.show()
+    }
+
+    private fun showTvSettings() {
+        currentScreen = "settings"
+        val view = makeRoot()
+        addTitle("TV SETTINGS", "Rename, edit network details")
+        profiles.forEachIndexed { i, p ->
+            addButton(p.name + " • RENAME") { renameProfile(i) }
+            addButton(if (p.ip.isBlank()) "Set IP / MAC for " + p.name else p.ip + " • EDIT") { editNetwork(i) }
+            if (p.ip.isNotBlank()) addButton("FORGET " + p.name.uppercase()) {
+                p.ip = ""; p.mac = ""; p.key = ""; saveProfiles(); showHome()
+            }
+        }
+        addButton("BACK", { showHome() })
+        setContentView(view)
+    }
+
+    private fun editNetwork(index: Int) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(6), dp(18), dp(6)) }
+        val ipField = EditText(this).apply { hint = "TV IP address"; setText(profiles[index].ip); inputType = InputType.TYPE_CLASS_TEXT }
+        val macField = EditText(this).apply { hint = "MAC address (optional, for power on)"; setText(profiles[index].mac); inputType = InputType.TYPE_CLASS_TEXT }
+        box.addView(ipField); box.addView(macField)
+        AlertDialog.Builder(this).setTitle(profiles[index].name).setView(box)
+            .setNegativeButton("Cancel", null).setPositiveButton("Save") { _, _ ->
+                profiles[index].ip = ipField.text.toString().trim()
+                profiles[index].mac = macField.text.toString().trim().uppercase()
+                saveProfiles(); showHome()
+            }.show()
+    }
+
+    private fun showDiscovery(slot: Int) {
+        currentScreen = "discovery"; statusView = null
+        val view = makeRoot()
+        addTitle("FIND YOUR TV", "Looking for LG TVs on your Wi-Fi…")
+        addStatus("Searching your local network")
+        addButton("SCAN AGAIN", { showDiscovery(slot) }, 40)
+        addButton("ENTER IP MANUALLY", {
+            val input = EditText(this).apply { hint = "TV IP address"; inputType = InputType.TYPE_CLASS_TEXT }
+            AlertDialog.Builder(this).setTitle("TV network address").setView(input)
+                .setNegativeButton("Cancel", null).setPositiveButton("Continue") { _, _ ->
+                    val ip = input.text.toString().trim()
+                    if (ip.isNotBlank()) assignAndConnect(slot, FoundTv(ip, "LG webOS TV"))
+                }.show()
+        }, 40)
+        addButton("BACK", { showHome() }, 40)
+        setContentView(view)
+        Thread {
+            val found = discoverTvs()
+            runOnUiThread {
+                if (currentScreen != "discovery") return@runOnUiThread
+                root.removeAllViews()
+                addTitle("SELECT YOUR TV", if (found.isEmpty()) "No TVs found on this network" else "Choose which TV belongs in this slot")
+                found.forEach { tv ->
+                    addButton(tv.name + "\n" + tv.ip, { assignAndConnect(slot, tv) }, 58)
+                }
+                addButton("SCAN AGAIN", { showDiscovery(slot) }, 40)
+                addButton("ENTER IP MANUALLY", {
+                    val input = EditText(this).apply { hint = "TV IP address"; inputType = InputType.TYPE_CLASS_TEXT }
+                    AlertDialog.Builder(this).setTitle("TV network address").setView(input)
+                        .setNegativeButton("Cancel", null).setPositiveButton("Continue") { _, _ ->
+                            val ip = input.text.toString().trim()
+                            if (ip.isNotBlank()) assignAndConnect(slot, FoundTv(ip, "LG webOS TV"))
+                        }.show()
+                }, 40)
+                addButton("BACK", { showHome() }, 40)
+            }
+        }.start()
+    }
+
+    private fun discoverTvs(): List<FoundTv> {
+        val found = linkedMapOf<String, FoundTv>()
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val lock = try { wifi.createMulticastLock("lg-ssdp").apply { setReferenceCounted(false); acquire() } } catch (_: Exception) { null }
+        try {
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 450
+                socket.broadcast = true
+                val query = ("M-SEARCH * HTTP/1.1\r\n" +
+                    "HOST: 239.255.255.250:1900\r\n" +
+                    "MAN: \"ssdp:discover\"\r\nMX: 2\r\n" +
+                    "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n").toByteArray()
+                socket.send(DatagramPacket(query, query.size, InetAddress.getByName("239.255.255.250"), 1900))
+                val end = System.currentTimeMillis() + 3500
+                while (System.currentTimeMillis() < end) {
+                    try {
+                        val data = ByteArray(8192)
+                        val packet = DatagramPacket(data, data.size)
+                        socket.receive(packet)
+                        val response = String(data, 0, packet.length)
+                        val location = Regex("(?im)^LOCATION:\\s*(.+)$").find(response)?.groupValues?.get(1)?.trim() ?: continue
+                        val ip = packet.address.hostAddress ?: continue
+                        if (found.containsKey(ip)) continue
+                        val name = readTvName(location) ?: "LG webOS TV"
+                        found[ip] = FoundTv(ip, name)
+                    } catch (_: java.net.SocketTimeoutException) {}
+                }
+            }
+        } catch (_: Exception) {
+        } finally { try { lock?.release() } catch (_: Exception) {} }
+        return found.values.sortedBy { it.ip }
+    }
+
+    private fun readTvName(location: String): String? {
+        return try {
+            val c = URL(location).openConnection() as HttpURLConnection
+            c.connectTimeout = 1200; c.readTimeout = 1200
+            val xml = c.inputStream.bufferedReader().use { it.readText() }
+            c.disconnect()
+            Regex("(?is)<friendlyName>\\s*(.*?)\\s*</friendlyName>").find(xml)?.groupValues?.get(1)
+                ?.replace("&amp;", "&")?.trim()
+        } catch (_: Exception) { null }
+    }
+
+    private fun assignAndConnect(slot: Int, tv: FoundTv) {
+        profiles[slot].ip = tv.ip
+        if (profiles[slot].mac.isBlank()) profiles[slot].mac = findMac(tv.ip) ?: ""
+        saveProfiles()
+        connectTo(slot)
+    }
+
+    private fun findMac(ip: String): String? {
+        try { InetAddress.getByName(ip).isReachable(600) } catch (_: Exception) {}
+        return try {
+            val lines = java.io.File("/proc/net/arp").readLines()
+            val line = lines.drop(1).firstOrNull { it.trim().startsWith(ip + " ") } ?: return null
+            val mac = line.trim().split(Regex("\\s+")).getOrNull(3) ?: return null
+            if (mac.matches(Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")) && mac != "00:00:00:00:00:00") mac.uppercase() else null
+        } catch (_: Exception) { null }
+    }
+
+    private fun connectTo(index: Int) {
+        activeIndex = index
+        val tv = profiles[index]
+        if (tv.ip.isBlank()) { showDiscovery(index); return }
+        currentScreen = "connecting"
+        statusView = null
+        val view = makeRoot()
+        addTitle("CONNECTING", tv.name)
+        addStatus("Waiting for LG TV…")
+        addButton("CANCEL", { ssap?.close(1000, "cancel"); showHome() })
+        setContentView(view)
+        val request = Request.Builder().url("wss://" + tv.ip + ":3001").build()
+        ssap?.close(1000, "switch TV"); pointer?.close(1000, "switch TV")
         ssap = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                val msg = JSONObject().put("type", "register").put("id", "register_0")
-                    .put("payload", JSONObject()
-                        .put(" pairingType", "PROMPT")
-                        .put("manifest", manifest()))
-                // Correct key spelling for webOS registration payload.
-                msg.getJSONObject("payload").remove(" pairingType")
-                msg.getJSONObject("payload").put("pairingType", "PROMPT")
-                val saved = prefs.getString("key", null)
-                if (saved != null) msg.getJSONObject("payload").put("client-key", saved)
-                webSocket.send(msg.toString())
-                setStatus(if (saved == null) "Approve the connection on your TV…" else "Authenticating…")
+                val payload = JSONObject().put("pairingType", "PROMPT").put("manifest", manifest())
+                if (tv.key.isNotBlank()) payload.put("client-key", tv.key)
+                webSocket.send(JSONObject().put("type", "register").put("id", "register_0").put("payload", payload).toString())
+                setStatus(if (tv.key.isBlank()) "Approve the connection on your LG TV…" else "Authenticating with TV…")
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 try {
@@ -108,24 +369,38 @@ class MainActivity : Activity() {
                     when (obj.optString("type")) {
                         "registered" -> {
                             val key = obj.optJSONObject("payload")?.optString("client-key")
-                            if (!key.isNullOrBlank() && key != "null") prefs.edit().putString("key", key).apply()
+                            if (!key.isNullOrBlank() && key != "null") {
+                                tv.key = key; saveProfiles()
+                            }
                             requestPointer(webSocket)
-                            runOnUiThread { showRemote("Connected") }
+                            runOnUiThread { showRemote("Connected to " + tv.name) }
+                            Thread {
+                                if (tv.mac.isBlank()) {
+                                    val mac = findMac(tv.ip)
+                                    if (mac != null) { tv.mac = mac; saveProfiles() }
+                                }
+                            }.start()
                         }
                         "response" -> {
                             val payload = obj.optJSONObject("payload")
-                            val url = payload?.optString("socketPath")
-                            if (!url.isNullOrBlank() && url != "null") {
-                                pendingPointerUrl = if (url.startsWith("ws")) url else "wss://${prefs.getString("ip","")}:3001$url"
+                            val path = payload?.optString("socketPath")
+                            if (!path.isNullOrBlank() && path != "null") {
+                                pendingPointerUrl = if (path.startsWith("ws")) path else "wss://" + tv.ip + ":3001" + path
                                 openPointer()
                             }
+                            val vol = payload?.optJSONObject("volumeStatus")
+                            if (vol != null) {
+                                currentVolume = vol.optInt("volume", currentVolume).coerceIn(0, 100)
+                                muted = vol.optBoolean("muteStatus", muted)
+                                runOnUiThread { volumeArc?.setVolume(currentVolume, muted) }
+                            }
                         }
-                        "error" -> setStatus("TV error: ${obj.optString("error")}")
+                        "error" -> setStatus("TV error: " + obj.optString("error"))
                     }
-                } catch (_: Exception) { setStatus("Received an unreadable TV response") }
+                } catch (_: Exception) { setStatus("Could not read the TV response") }
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                setStatus("Connection failed: ${t.message ?: "TV unavailable"}")
+                setStatus("Connection failed. Check the TV is on and both devices share Wi-Fi.")
             }
         })
     }
@@ -143,103 +418,161 @@ class MainActivity : Activity() {
     }
 
     private fun requestPointer(ws: WebSocket) {
-        val id = "pointer_${++requestId}"
-        ws.send(JSONObject().put("type", "request").put("id", id)
-            .put("uri", "ssap:// com.webos.service.networkinput/getPointerInputSocket".replace(" ", "")).toString())
+        ws.send(JSONObject().put("type", "request").put("id", "pointer_" + (++requestId))
+            .put("uri", "ssap://com.webos.service.networkinput/getPointerInputSocket").toString())
+        ws.send(JSONObject().put("type", "request").put("id", "volume_" + (++requestId))
+            .put("uri", "ssap://audio/getVolume").toString())
     }
 
     private fun openPointer() {
         val url = pendingPointerUrl ?: return
         pointer?.close(1000, "reconnect")
         pointer = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) { setStatus("Connected to LG C3") }
+            override fun onOpen(webSocket: WebSocket, response: Response) { setStatus("Navigation ready") }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                setStatus("Remote navigation channel failed: ${t.message}")
+                setStatus("Navigation connection failed")
             }
         })
     }
 
     private fun showRemote(message: String) {
-        runOnUiThread {
-            root = base()
-            root.addView(text("LG C3", 18f))
-            status = text(message, 11f); root.addView(status)
-            val grid = GridLayout(this).apply { columnCount = 3; rowCount = 3 }
-            fun add(label: String, action: () -> Unit) {
-                val b = button(label, action)
-                grid.addView(b, GridLayout.LayoutParams().apply {
-                    width = 0; height = 58; columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
-                })
+        currentScreen = "remote"; statusView = null
+        val view = makeRoot()
+        addTitle(profiles[activeIndex].name, message)
+        val grid = android.widget.GridLayout(this).apply { columnCount = 3; rowCount = 3 }
+        fun cell(label: String, action: () -> Unit) {
+            val b = button(label, action, 46)
+            val lp = android.widget.GridLayout.LayoutParams().apply {
+                width = 0; height = dp(47)
+                columnSpec = android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f)
+                setMargins(dp(2), dp(2), dp(2), dp(2))
             }
-            add("HOME") { key("HOME") }
-            add("▲") { key("UP") }
-            add("BACK") { key("BACK") }
-            add("◀") { key("LEFT") }
-            add("OK") { key("ENTER") }
-            add("▶") { key("RIGHT") }
-            add("VOL −") { command("ssap://audio/volumeDown") }
-            add("▼") { key("DOWN") }
-            add("VOL +") { command("ssap://audio/volumeUp") }
-            root.addView(grid)
-            root.addView(button("MUTE") { command("ssap://audio/setMute", JSONObject().put("mute", true)) })
-            root.addView(button("PLAY / PAUSE") { key("PLAY") })
-            root.addView(button("POWER OFF") { command("ssap://system/turnOff") })
-            root.addView(button("POWER ON  •  WAKE TV") { wakeTv() })
-            root.addView(button("SETTINGS") { showSetup() })
-            setContentView(root)
+            grid.addView(b, lp)
         }
+        cell(" ", {}) ; cell("▲") { key("UP") }; cell("⌂") { key("HOME") }
+        cell("◀") { key("LEFT") }; cell("OK") { key("ENTER") }; cell("▶") { key("RIGHT") }
+        cell("BACK") { key("BACK") }; cell("▼") { key("DOWN") }; cell(" ") {}
+        root.addView(grid, LinearLayout.LayoutParams(-1, -2))
+        space(4)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        val vol = button("VOLUME", { showVolume() }, 44)
+        row.addView(vol, LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
+        val power = button("POWER", { powerMenu() }, 44)
+        row.addView(power, LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
+        root.addView(row)
+        addButton("CHANGE TV", { ssap?.close(1000, "change TV"); pointer?.close(1000, "change TV"); showHome() }, 38)
+        addStatus("Turn on: hold POWER for options")
+        setContentView(view)
+    }
+
+    private fun powerMenu() {
+        AlertDialog.Builder(this).setTitle("Power • " + profiles[activeIndex].name)
+            .setItems(arrayOf("Turn TV off", "Wake TV")) { _, which ->
+                if (which == 0) command("ssap://system/turnOff") else wakeTv()
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun showVolume() {
+        currentScreen = "volume"; statusView = null
+        val view = makeRoot()
+        addTitle("VOLUME", profiles[activeIndex].name)
+        volumeArc = VolumeArcView(this).apply { setVolume(currentVolume, muted) }
+        root.addView(volumeArc, LinearLayout.LayoutParams(-1, dp(165)))
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        row.addView(button("−", { adjustVolume(-2) }, 54), LinearLayout.LayoutParams(0, dp(54), 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
+        row.addView(button("+", { adjustVolume(2) }, 54), LinearLayout.LayoutParams(0, dp(54), 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
+        root.addView(row)
+        addButton(if (muted) "UNMUTE" else "MUTE", { toggleMute() }, 42)
+        addButton("BACK TO REMOTE", { showRemote("Connected to " + profiles[activeIndex].name) }, 40)
+        addStatus("Rotate the watch bezel to adjust volume, if supported.")
+        setContentView(view)
+        command("ssap://audio/getVolume")
+    }
+
+    private fun adjustVolume(delta: Int) {
+        currentVolume = (currentVolume + delta).coerceIn(0, 100)
+        muted = false
+        volumeArc?.setVolume(currentVolume, muted)
+        command("ssap://audio/setVolume", JSONObject().put("volume", currentVolume))
+    }
+
+    private fun toggleMute() {
+        muted = !muted
+        volumeArc?.setVolume(currentVolume, muted)
+        command("ssap://audio/setMute", JSONObject().put("mute", muted))
+        if (currentScreen == "volume") showVolume()
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (currentScreen == "volume" && event.action == MotionEvent.ACTION_SCROLL) {
+            val delta = event.getAxisValue(MotionEvent.AXIS_SCROLL)
+            if (delta != 0f) { adjustVolume(if (delta > 0) 2 else -2); return true }
+        }
+        return super.onGenericMotionEvent(event)
     }
 
     private fun key(name: String) {
         val ws = pointer
-        if (ws == null) { setStatus("Navigation channel not ready"); return }
-        ws.send("type:button\nname:$name\n\n")
+        if (ws == null) { setStatus("Navigation channel is still starting"); return }
+        ws.send("type:button\nname:" + name + "\n\n")
     }
 
     private fun command(uri: String, payload: JSONObject = JSONObject()) {
-        ssap?.send(JSONObject().put("type", "request").put("id", "cmd_${++requestId}")
+        ssap?.send(JSONObject().put("type", "request").put("id", "cmd_" + (++requestId))
             .put("uri", uri).put("payload", payload).toString())
     }
 
     private fun wakeTv() {
-        val macText = prefs.getString("mac", "") ?: ""
-        val bytes = macText.split(":", "-").mapNotNull { it.toIntOrNull(16) }
-        if (bytes.size != 6) { setStatus("Enter a valid TV MAC address in Settings"); return }
-        try {
-            val packet = ByteArray(102)
-            for (i in 0..5) packet[i] = 0xff.toByte()
-            for (i in 0 until 16) for (j in 0..5) packet[6 + i * 6 + j] = bytes[j].toByte()
-            Thread {
-                try {
-                    DatagramSocket().use { socket ->
-                        socket.broadcast = true
-                        repeat(5) {
-                            socket.send(DatagramPacket(packet, packet.size, InetAddress.getByName("255.255.255.255"), 9))
-                            Thread.sleep(350)
-                        }
+        val mac = profiles.getOrNull(activeIndex)?.mac.orEmpty()
+        val bytes = mac.split(":", "-").mapNotNull { it.toIntOrNull(16) }
+        if (bytes.size != 6) {
+            setStatus("TV MAC was not discovered. Add it in TV Settings for Wake-on-LAN.")
+            showTvSettings()
+            return
+        }
+        val packet = ByteArray(102)
+        for (i in 0..5) packet[i] = 0xff.toByte()
+        for (i in 0 until 16) for (j in 0..5) packet[6 + i * 6 + j] = bytes[j].toByte()
+        Thread {
+            try {
+                DatagramSocket().use { socket ->
+                    socket.broadcast = true
+                    repeat(5) {
+                        socket.send(DatagramPacket(packet, packet.size, InetAddress.getByName("255.255.255.255"), 9))
+                        Thread.sleep(350)
                     }
-                    setStatus("Wake packet sent. Waiting for TV…")
-                    Thread.sleep(7000)
-                    connect()
-                } catch (e: Exception) { setStatus("Wake-up failed: ${e.message}") }
-            }.start()
-        } catch (e: Exception) { setStatus("Invalid MAC address") }
-    }
-
-    private fun trustAllManager(): X509TrustManager = object : X509TrustManager {
-        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-        override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-    }
-
-    private fun trustAllSocketFactory(): SSLSocketFactory {
-        val tm = trustAllManager()
-        return SSLContext.getInstance("TLS").apply { init(null, arrayOf(tm), SecureRandom()) }.socketFactory
+                }
+                setStatus("Wake packet sent. Waiting for TV…")
+                Thread.sleep(7000)
+                connectTo(activeIndex)
+            } catch (e: Exception) { setStatus("Wake-up failed: " + (e.message ?: "network error")) }
+        }.start()
     }
 
     override fun onDestroy() {
-        ssap?.close(1000, "app closed")
-        pointer?.close(1000, "app closed")
+        ssap?.close(1000, "app closed"); pointer?.close(1000, "app closed")
         super.onDestroy()
+    }
+
+    private inner class VolumeArcView(context: Context) : View(context) {
+        private val track = Paint(3).apply { style = Paint.Style.STROKE; strokeWidth = dp(10).toFloat(); strokeCap = Paint.Cap.ROUND; color = 0xff343b46.toInt() }
+        private val active = Paint(3).apply { style = Paint.Style.STROKE; strokeWidth = dp(10).toFloat(); strokeCap = Paint.Cap.ROUND; color = 0xff4da3ff.toInt() }
+        private val label = Paint(3).apply { color = 0xffffffff.toInt(); textAlign = Paint.Align.CENTER; textSize = dp(27).toFloat(); typeface = android.graphics.Typeface.DEFAULT_BOLD }
+        private val small = Paint(3).apply { color = 0xffb8c1ce.toInt(); textAlign = Paint.Align.CENTER; textSize = dp(11).toFloat() }
+        private var value = 0
+        private var isMuted = false
+        fun setVolume(v: Int, mute: Boolean) { value = v.coerceIn(0, 100); isMuted = mute; invalidate() }
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height * 0.68f
+            val radius = (width.coerceAtMost(height * 1.7f) / 2f) - dp(17)
+            val rect = RectF(cx - radius, cy - radius, cx + radius, cy + radius)
+            canvas.drawArc(rect, 150f, 240f, false, track)
+            canvas.drawArc(rect, 150f, 240f * value / 100f, false, active)
+            canvas.drawText(if (isMuted) "MUTED" else value.toString() + "%", cx, cy - dp(2), label)
+            canvas.drawText("0", cx - radius * 0.78f, cy + radius * 0.48f, small)
+            canvas.drawText("100", cx + radius * 0.78f, cy + radius * 0.48f, small)
+        }
     }
 }
