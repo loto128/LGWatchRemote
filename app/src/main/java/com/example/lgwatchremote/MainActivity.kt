@@ -139,7 +139,7 @@ class MainActivity : Activity() {
         }
         // User-confirmed Wi-Fi MAC for Front House C3. Keep it attached only
         // to the second profile and persist it across ordinary APK updates.
-        if (profiles[1].mac != "34:19:4D:3D:01:08") {
+        if (profiles[1].mac.isBlank()) {
             profiles[1].mac = "34:19:4D:3D:01:08"
             saveProfiles()
         }
