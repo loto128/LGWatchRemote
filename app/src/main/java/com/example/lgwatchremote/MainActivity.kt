@@ -273,7 +273,7 @@ class MainActivity : Activity() {
     }
     private fun setStatus(s: String) { runOnUiThread { statusView?.text = s } }
 
-    private fun showHome() {
+    private fun showHome(refreshPower: Boolean = true) {
         currentScreen = "home"; statusView = null
         val view = makeRoot()
         addTitle("LG TV REMOTE", "Choose a television")
@@ -306,6 +306,27 @@ class MainActivity : Activity() {
         addButton("TV SETTINGS", { showTvSettings() }, 40)
         addStatus("First-time pairing asks you to approve the connection on the TV.")
         setContentView(view)
+        if (refreshPower) refreshPowerStates()
+    }
+
+    private fun refreshPowerStates() {
+        profiles.forEachIndexed { index, profile ->
+            if (profile.ip.isBlank()) return@forEachIndexed
+            Thread {
+                val isOn = try {
+                    Socket().use { socket ->
+                        socket.connect(InetSocketAddress(profile.ip, 3001), 650)
+                        true
+                    }
+                } catch (_: Exception) { false }
+                runOnUiThread {
+                    while (tvPowerStates.size <= index) tvPowerStates.add(false)
+                    val changed = tvPowerStates[index] != isOn
+                    tvPowerStates[index] = isOn
+                    if (changed && currentScreen == "home") showHome(false)
+                }
+            }.start()
+        }
     }
 
     private fun renameProfile(index: Int) {
