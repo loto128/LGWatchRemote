@@ -1,6 +1,7 @@
 package com.example.lgwatchremote
 
 import android.app.Activity
+import android.animation.ValueAnimator
 import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Canvas
@@ -48,6 +49,7 @@ private data class FoundTv(val ip: String, val name: String)
 class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("lg_remote", MODE_PRIVATE) }
     private val profiles = mutableListOf<TvProfile>()
+    private val tvPowerStates = mutableListOf(false, false)
     private var activeIndex = -1
     private var currentScreen = "home"
     private var currentVolume = 0
@@ -181,13 +183,22 @@ class MainActivity : Activity() {
                 setColor(0xff252a32.toInt()); cornerRadius = dp(22).toFloat()
                 setStroke(dp(1), 0xff454d59.toInt())
             }
-            setOnClickListener { action() }
+            setOnClickListener { flashPress(this, 0xff252a32.toInt()); action() }
         }
 
-    private fun powerButton(action: () -> Unit, size: Int = 44): View {
+    private fun flashPress(view: View, baseColor: Int) {
+        val shape = view.background as? android.graphics.drawable.GradientDrawable ?: return
+        ValueAnimator.ofArgb(baseColor, 0xff626b78.toInt(), baseColor).apply {
+            duration = 240
+            addUpdateListener { shape.setColor(it.animatedValue as Int) }
+            start()
+        }
+    }
+
+    private fun powerButton(action: () -> Unit, size: Int = 44, isOn: Boolean = false, markOffOnClick: Boolean = false): View {
         return object : View(this) {
             private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = 0xffff4b55.toInt()
+                color = if (isOn) 0xff35d07f.toInt() else 0xffff4b55.toInt()
                 style = Paint.Style.STROKE
                 strokeWidth = dp(3).toFloat()
                 strokeCap = Paint.Cap.ROUND
@@ -201,7 +212,12 @@ class MainActivity : Activity() {
                     setStroke(dp(1), 0xff454d59.toInt())
                 }
                 contentDescription = "Power"
-                setOnClickListener { action() }
+                setOnClickListener {
+                    flashPress(this, 0xff252a32.toInt())
+                    if (markOffOnClick) paint.color = 0xffff4b55.toInt()
+                    action()
+                    invalidate()
+                }
             }
             override fun onDraw(canvas: Canvas) {
                 super.onDraw(canvas)
@@ -228,7 +244,7 @@ class MainActivity : Activity() {
             setPadding(0, dp(3), 0, dp(8))
         }
         root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
         }
         scroll.addView(root, ViewGroup.LayoutParams(-1, -2))
         outer.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -270,7 +286,7 @@ class MainActivity : Activity() {
                     setStroke(dp(1), 0xff343b46.toInt())
                 }
             }
-            val wake = powerButton({ wakeTv(index) }, 54).apply {
+            val wake = powerButton({ wakeTv(index) }, 54, tvPowerStates.getOrElse(index) { false }).apply {
                 contentDescription = "Wake " + p.name
             }
             card.addView(wake, LinearLayout.LayoutParams(dp(54), dp(54)).apply { setMargins(dp(2), dp(2), dp(5), dp(2)) })
@@ -467,6 +483,8 @@ class MainActivity : Activity() {
                                 tv.key = key; saveProfiles()
                             }
                             requestPointer(webSocket)
+                            while (tvPowerStates.size <= index) tvPowerStates.add(false)
+                            tvPowerStates[index] = true
                             runOnUiThread { showRemote("Connected to " + tv.name) }
                             Thread {
                                 if (tv.mac.isBlank()) {
@@ -496,6 +514,8 @@ class MainActivity : Activity() {
                 } catch (_: Exception) { setStatus("Could not read the TV response") }
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                while (tvPowerStates.size <= index) tvPowerStates.add(false)
+                tvPowerStates[index] = false
                 setStatus("Connection failed. Check the TV is on and both devices share Wi-Fi.")
             }
         })
@@ -546,9 +566,7 @@ class MainActivity : Activity() {
         currentScreen = "remote"; statusView = null
         val view = makeRoot()
 
-        // Move the control cluster down within the round display's usable area.
-        val topOffsetPx = (resources.displayMetrics.heightPixels * 0.07f).toInt()
-        root.addView(View(this), LinearLayout.LayoutParams(1, topOffsetPx))
+        // Center the complete remote vertically in the watch's circular safe area.
 
         // Five equal-size directional controls with a centered OK button.
         val grid = android.widget.GridLayout(this).apply {
@@ -588,9 +606,9 @@ class MainActivity : Activity() {
         gapCell(); padButton("▲", { key("UP") }); gapCell()
         padButton("◀", { key("LEFT") }); padButton("OK", { key("ENTER") }); padButton("▶", { key("RIGHT") })
         gapCell(); padButton("▼", { key("DOWN") }); gapCell()
-        root.addView(grid, LinearLayout.LayoutParams(-1, -2))
+        root.addView(grid, LinearLayout.LayoutParams(dp(174), -2).apply { gravity = Gravity.CENTER })
 
-        space(14)
+        space(7)
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -615,16 +633,19 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        bottom.addView(powerButton({ command("ssap://system/turnOff") }, 36),
-            LinearLayout.LayoutParams(dp(36), dp(36)).apply { setMargins(dp(2), 0, dp(4), 0) })
+        bottom.addView(powerButton({
+            command("ssap://system/turnOff")
+            tvPowerStates[activeIndex] = false
+        }, 32, tvPowerStates.getOrElse(activeIndex) { false }, true),
+            LinearLayout.LayoutParams(dp(32), dp(32)).apply { setMargins(dp(2), 0, dp(4), 0) })
         bottom.addView(button("CHANGE TV", {
             ssap?.close(1000, "change TV")
             pointer?.close(1000, "change TV")
             showHome()
-        }, 36), LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+        }, 32), LinearLayout.LayoutParams(0, dp(32), 1f).apply {
             setMargins(dp(4), 0, dp(2), 0)
         })
-        root.addView(bottom, LinearLayout.LayoutParams(dp(190), dp(40)).apply { gravity = Gravity.CENTER })
+        root.addView(bottom, LinearLayout.LayoutParams(dp(150), dp(36)).apply { gravity = Gravity.CENTER })
         setContentView(view)
     }
 
