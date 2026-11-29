@@ -227,7 +227,7 @@ class MainActivity : Activity() {
                 canvas.drawArc(RectF(cx-r, cy-r, cx+r, cy+r),  fortyFive(), 270f, false, paint)
                 canvas.drawLine(cx, cy-r-dp(4), cx, cy+dp(1), paint)
             }
-            private fun fortyFive() = 135f
+            private fun fortyFive() = 315f
         }.apply {
             layoutParams = ViewGroup.LayoutParams(dp(size), dp(size))
         }
