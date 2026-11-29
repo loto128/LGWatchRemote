@@ -1,5 +1,6 @@
 
 name: Build LG Watch Remote APK
+# Debug builds use the repository's persistent signing key when configured.
 
 on:
   workflow_dispatch:
