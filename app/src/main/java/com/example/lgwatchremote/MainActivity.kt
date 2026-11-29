@@ -8,6 +8,8 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.net.wifi.WifiManager
 import android.os.Bundle
+import android.os.Build
+import android.window.OnBackInvokedCallback
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
@@ -57,6 +59,7 @@ class MainActivity : Activity() {
     private var pendingPointerUrl: String? = null
     private var requestId = 0
     private var statusView: TextView? = null
+    private var backCallback: OnBackInvokedCallback? = null
     private var volumeArc: VolumeArcView? = null
     private lateinit var root: LinearLayout
     private val client: OkHttpClient by lazy {
@@ -89,6 +92,10 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         loadProfiles()
+        if (Build.VERSION.SDK_INT >= 33) {
+            backCallback = OnBackInvokedCallback { navigateBack() }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(0, backCallback!!)
+        }
         showHome()
     }
 
@@ -110,7 +117,9 @@ class MainActivity : Activity() {
     }
 
     @Suppress("DEPRECATION")
-    override fun onBackPressed() = navigateBack()
+    override fun onBackPressed() {
+        if (Build.VERSION.SDK_INT < 33) navigateBack() else super.onBackPressed()
+    }
 
     private fun loadProfiles() {
         profiles.clear()
@@ -538,7 +547,7 @@ class MainActivity : Activity() {
         val view = makeRoot()
 
         // Move the control cluster down within the round display's usable area.
-        val topOffsetPx = (resources.displayMetrics.heightPixels * 0.12f).toInt()
+        val topOffsetPx = (resources.displayMetrics.heightPixels * 0.07f).toInt()
         root.addView(View(this), LinearLayout.LayoutParams(1, topOffsetPx))
 
         // Five equal-size directional controls with a centered OK button.
@@ -561,7 +570,7 @@ class MainActivity : Activity() {
             }
             val lp = android.widget.GridLayout.LayoutParams().apply {
                 width = 0
-                height = dp(50)
+                height = dp(60)
                 columnSpec = android.widget.GridLayout.spec(android.widget.GridLayout.UNDEFINED, 1f)
                 setMargins(dp(3), dp(3), dp(3), dp(3))
             }
@@ -581,19 +590,22 @@ class MainActivity : Activity() {
         gapCell(); padButton("▼", { key("DOWN") }); gapCell()
         root.addView(grid, LinearLayout.LayoutParams(-1, -2))
 
-        space(24)
+        space(14)
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
         fun actionButton(label: String, action: () -> Unit) {
-            actions.addView(button(label, action, 42),
+            val control = button(label, action, 42).apply {
+                if (label == "⌂") { textSize = 22f; contentDescription = "Home" }
+            }
+            actions.addView(control,
                 LinearLayout.LayoutParams(0, dp(42), 1f).apply {
                     setMargins(dp(2), 0, dp(2), 0)
                 })
         }
         actionButton("BACK", { key("BACK") })
-        actionButton("HOME", { key("HOME") })
+        actionButton("⌂", { key("HOME") })
         actionButton("VOLUME", { showVolume() })
         root.addView(actions)
 
@@ -603,16 +615,16 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        bottom.addView(powerButton({ command("ssap://system/turnOff") }, 42),
-            LinearLayout.LayoutParams(dp(42), dp(42)).apply { setMargins(dp(2), 0, dp(4), 0) })
+        bottom.addView(powerButton({ command("ssap://system/turnOff") }, 36),
+            LinearLayout.LayoutParams(dp(36), dp(36)).apply { setMargins(dp(2), 0, dp(4), 0) })
         bottom.addView(button("CHANGE TV", {
             ssap?.close(1000, "change TV")
             pointer?.close(1000, "change TV")
             showHome()
-        }, 42), LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+        }, 36), LinearLayout.LayoutParams(0, dp(36), 1f).apply {
             setMargins(dp(4), 0, dp(2), 0)
         })
-        root.addView(bottom)
+        root.addView(bottom, LinearLayout.LayoutParams(dp(190), dp(40)).apply { gravity = Gravity.CENTER })
         setContentView(view)
     }
 
@@ -628,10 +640,10 @@ class MainActivity : Activity() {
         val view = makeRoot()
         volumeArc = VolumeArcView(this).apply { setVolume(currentVolume, muted) }
         root.addView(volumeArc, LinearLayout.LayoutParams(-1, dp(165)))
-        space(12)
+        space(8)
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        row.addView(button("−", { adjustVolume(-2) }, 54), LinearLayout.LayoutParams(0, dp(54), 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
-        row.addView(button("+", { adjustVolume(2) }, 54), LinearLayout.LayoutParams(0, dp(54), 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
+        row.addView(button("−", { adjustVolume(-2) }, 41), LinearLayout.LayoutParams(0, dp(41), 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
+        row.addView(button("+", { adjustVolume(2) }, 41), LinearLayout.LayoutParams(0, dp(41), 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
         root.addView(row)
         addButton(if (muted) "UNMUTE" else "MUTE", { toggleMute() }, 42)
         addButton("BACK TO REMOTE", { showRemote("Connected to " + profiles[activeIndex].name) }, 40)
@@ -764,6 +776,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         ssap?.close(1000, "app closed"); pointer?.close(1000, "app closed")
+        if (Build.VERSION.SDK_INT >= 33) backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
         super.onDestroy()
     }
 
@@ -784,8 +797,8 @@ class MainActivity : Activity() {
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val cx = width / 2f
-            val cy = height * 0.48f
-            val radius = (width.coerceAtMost((height * 1.7f).toInt()) / 2f) - dp(17)
+            val cy = height * 0.53f
+            val radius = (width.coerceAtMost((height * 1.7f).toInt()) / 2f) - dp(19)
             val rect = RectF(cx - radius, cy - radius, cx + radius, cy + radius)
             canvas.drawArc(rect, 150f, 240f, false, track)
             canvas.drawArc(rect, 150f, 240f * value / 100f, false, active)
