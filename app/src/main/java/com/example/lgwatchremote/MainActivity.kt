@@ -585,6 +585,10 @@ class MainActivity : Activity() {
                     setStroke(dp(if (label == "OK") 2 else 1),
                         if (label == "OK") 0xff8293a8.toInt() else 0xff3b4655.toInt())
                 }
+                setOnClickListener {
+                    flashPress(this, if (label == "OK") 0xff3b4655.toInt() else 0xff202630.toInt())
+                    action()
+                }
             }
             val lp = android.widget.GridLayout.LayoutParams().apply {
                 width = 0
