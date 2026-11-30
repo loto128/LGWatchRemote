@@ -534,17 +534,20 @@ class MainActivity : Activity() {
                     !it.contains("INCOMPLETE", true) && !it.contains("FAILED", true) &&
                         it.contains("lladdr", true)
                 } ?: return null
-                return Regex("(?i)\\\\blladdr\\\\s+(([0-9a-f]{2}:){5}[0-9a-f]{2})\\\\b")
-                    .find(line)?.groupValues?.get(1)?.uppercase()
+                val fields = line.trim().split(Regex("\\s+"))
+                val macIndex = fields.indexOfFirst { it.equals("lladdr", true) } + 1
+                val mac = fields.getOrNull(macIndex) ?: return null
+                return if (mac.matches(Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")))
+                    mac.uppercase() else null
             } catch (_: Exception) { return null }
         }
 
         fun readProcArp(): String? {
             return try {
                 val line = java.io.File("/proc/net/arp").readLines().drop(1)
-                    .firstOrNull { it.trim().split(Regex("\\\\s+")).firstOrNull() == ip }
+                    .firstOrNull { it.trim().split(Regex("\\s+")).firstOrNull() == ip }
                     ?: return null
-                val fields = line.trim().split(Regex("\\\\s+"))
+                val fields = line.trim().split(Regex("\\s+"))
                 val mac = fields.getOrNull(3) ?: return null
                 if (mac.matches(Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")) &&
                     mac != "00:00:00:00:00:00") mac.uppercase() else null
