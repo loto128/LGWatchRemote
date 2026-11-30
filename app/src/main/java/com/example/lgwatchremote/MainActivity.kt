@@ -44,7 +44,7 @@ private data class TvProfile(
     var mac: String = "",
     var key: String = ""
 )
-private data class FoundTv(val ip: String, val name: String)
+private data class FoundTv(val ip: String, val name: String, val mac: String = "")
 
 class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("lg_remote", MODE_PRIVATE) }
@@ -309,20 +309,24 @@ class MainActivity : Activity() {
         if (refreshPower) refreshPowerStates()
     }
 
+    private fun setTvPowerState(index: Int, isOn: Boolean) {
+        while (tvPowerStates.size <= index) tvPowerStates.add(false)
+        tvPowerStates[index] = isOn
+    }
+
     private fun refreshPowerStates() {
         profiles.forEachIndexed { index, profile ->
             if (profile.ip.isBlank()) return@forEachIndexed
             Thread {
                 val isOn = try {
                     Socket().use { socket ->
-                        socket.connect(InetSocketAddress(profile.ip, 3001), 650)
+                        socket.connect(InetSocketAddress(profile.ip, 3001), 900)
                         true
                     }
                 } catch (_: Exception) { false }
                 runOnUiThread {
-                    while (tvPowerStates.size <= index) tvPowerStates.add(false)
-                    val changed = tvPowerStates[index] != isOn
-                    tvPowerStates[index] = isOn
+                    val changed = tvPowerStates.getOrElse(index) { false } != isOn
+                    setTvPowerState(index, isOn)
                     if (changed && currentScreen == "home") showHome(false)
                 }
             }.start()
@@ -437,7 +441,8 @@ class MainActivity : Activity() {
                         val ip = packet.address.hostAddress ?: continue
                         if (found.containsKey(ip)) continue
                         val name = readTvName(location) ?: "LG webOS TV"
-                        found[ip] = FoundTv(ip, name)
+                        val mac = findMac(ip) ?: ""
+                        found[ip] = FoundTv(ip, name, mac)
                     } catch (_: java.net.SocketTimeoutException) {}
                 }
             }
@@ -459,9 +464,27 @@ class MainActivity : Activity() {
 
     private fun assignAndConnect(slot: Int, tv: FoundTv) {
         profiles[slot].ip = tv.ip
-        if (profiles[slot].mac.isBlank()) profiles[slot].mac = findMac(tv.ip) ?: ""
+        if (tv.mac.isNotBlank()) profiles[slot].mac = tv.mac
+        else if (profiles[slot].mac.isBlank()) profiles[slot].mac = findMac(tv.ip) ?: ""
         saveProfiles()
         connectTo(slot)
+    }
+
+    // SSDP discovery is used to recover a TV's current DHCP address. The saved
+    // Wi-Fi MAC identifies which of the discovered LG TVs belongs to this profile.
+    private fun rediscoverProfileIp(index: Int): Boolean {
+        if (index !in profiles.indices) return false
+        val profile = profiles[index]
+        val wantedMac = profile.mac.trim().uppercase().replace('-', ':')
+        if (wantedMac.isBlank()) return false
+        val match = discoverTvs().firstOrNull {
+            it.mac.isNotBlank() && it.mac.uppercase().replace('-', ':') == wantedMac
+        } ?: return false
+        if (profile.ip != match.ip) {
+            profile.ip = match.ip
+            saveProfiles()
+        }
+        return true
     }
 
     private fun findMac(ip: String): String? {
@@ -475,6 +498,29 @@ class MainActivity : Activity() {
     }
 
     private fun connectTo(index: Int) {
+        if (index !in profiles.indices) return
+        activeIndex = index
+        currentScreen = "connecting"
+        statusView = null
+        val loading = makeRoot()
+        addTitle("FINDING TV", profiles[index].name)
+        addStatus("Checking the saved address and searching by MAC…")
+        addButton("CANCEL", { showHome() })
+        setContentView(loading)
+        Thread {
+            val found = rediscoverProfileIp(index)
+            runOnUiThread {
+                if (currentScreen != "connecting" || activeIndex != index) return@runOnUiThread
+                if (found || profiles[index].ip.isNotBlank()) connectToResolved(index)
+                else {
+                    setStatus("Could not find this TV. Make sure it is on the same Wi-Fi, then scan again.")
+                    addButton("FIND TV AGAIN", { showDiscovery(index) })
+                }
+            }
+        }.start()
+    }
+
+    private fun connectToResolved(index: Int) {
         activeIndex = index
         val tv = profiles[index]
         if (tv.ip.isBlank()) { showDiscovery(index); return }
@@ -504,8 +550,7 @@ class MainActivity : Activity() {
                                 tv.key = key; saveProfiles()
                             }
                             requestPointer(webSocket)
-                            while (tvPowerStates.size <= index) tvPowerStates.add(false)
-                            tvPowerStates[index] = true
+                            setTvPowerState(index, true)
                             runOnUiThread { showRemote("Connected to " + tv.name) }
                             Thread {
                                 if (tv.mac.isBlank()) {
@@ -523,6 +568,10 @@ class MainActivity : Activity() {
                             }
                             // LG firmware may return volume fields directly in payload,
                             // or nest them under volumeStatus. Accept both response shapes.
+                            val powerState = payload?.optString("state")?.lowercase()
+                            if (powerState == "active" || powerState == "screen on") {
+                                runOnUiThread { setTvPowerState(index, true) }
+                            }
                             val vol = payload?.optJSONObject("volumeStatus") ?: payload
                             if (vol != null && (vol.has("volume") || vol.has("muteStatus") || vol.has("muted"))) {
                                 currentVolume = vol.optInt("volume", currentVolume).coerceIn(0, 100)
@@ -535,8 +584,7 @@ class MainActivity : Activity() {
                 } catch (_: Exception) { setStatus("Could not read the TV response") }
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                while (tvPowerStates.size <= index) tvPowerStates.add(false)
-                tvPowerStates[index] = false
+                setTvPowerState(index, false)
                 setStatus("Connection failed. Check the TV is on and both devices share Wi-Fi.")
             }
         })
@@ -570,6 +618,8 @@ class MainActivity : Activity() {
             .put("uri", "ssap://com.webos.service.networkinput/getPointerInputSocket").toString())
         ws.send(JSONObject().put("type", "request").put("id", "volume_" + (++requestId))
             .put("uri", "ssap://audio/getVolume").toString())
+        ws.send(JSONObject().put("type", "request").put("id", "power_" + (++requestId))
+            .put("uri", "ssap://system/getPowerState").toString())
     }
 
     private fun openPointer() {
@@ -660,8 +710,9 @@ class MainActivity : Activity() {
         }
         bottom.addView(powerButton({
             command("ssap://system/turnOff")
-            tvPowerStates[activeIndex] = false
-        }, 32, tvPowerStates.getOrElse(activeIndex) { false }, true),
+            setTvPowerState(activeIndex, false)
+            showRemote("Turning off " + profiles[activeIndex].name)
+        }, 32, tvPowerStates.getOrElse(activeIndex) { false }),
             LinearLayout.LayoutParams(dp(32), dp(32)).apply { setMargins(dp(2), 0, dp(4), 0) })
         bottom.addView(button("CHANGE TV", {
             ssap?.close(1000, "change TV")
@@ -799,9 +850,13 @@ class MainActivity : Activity() {
                 var ready = false
                 val deadline = System.currentTimeMillis() + 30000
                 while (System.currentTimeMillis() < deadline && !ready) {
+                    // The TV may have received a new DHCP address while asleep.
+                    // Re-run SSDP and match its saved MAC before probing the old IP.
+                    try { rediscoverProfileIp(index) } catch (_: Exception) {}
+                    val currentIp = profiles[index].ip
                     try {
                         Socket().use { probe ->
-                            probe.connect(InetSocketAddress(tv.ip, 3001), 900)
+                            probe.connect(InetSocketAddress(currentIp, 3001), 900)
                             ready = true
                         }
                     } catch (_: Exception) {}
