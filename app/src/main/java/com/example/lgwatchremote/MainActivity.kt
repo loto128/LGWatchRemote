@@ -351,7 +351,7 @@ class MainActivity : Activity() {
                 connectTo(i)
             }
             if (p.ip.isNotBlank()) addButton("FORGET " + p.name.uppercase()) {
-                p.ip = ""; p.mac = ""; p.key = ""; saveProfiles(); showHome()
+                p.ip = ""; p.key = ""; saveProfiles(); showHome()
             }
         }
         addButton("BACK", { showHome() })
@@ -360,13 +360,17 @@ class MainActivity : Activity() {
 
     private fun editNetwork(index: Int) {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(6), dp(18), dp(6)) }
-        val ipField = EditText(this).apply { hint = "TV IP address"; setText(profiles[index].ip); inputType = InputType.TYPE_CLASS_TEXT }
-        val macField = EditText(this).apply { hint = "MAC address (optional, for power on)"; setText(profiles[index].mac); inputType = InputType.TYPE_CLASS_TEXT }
-        box.addView(ipField); box.addView(macField)
+        val ipField = EditText(this).apply {
+            hint = "TV IP address (temporary)"
+            setText(profiles[index].ip)
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        box.addView(text("Fixed TV identity: " + profiles[index].mac, 12f))
+        box.addView(text("The app refreshes the IP automatically by matching this MAC address.", 11f))
+        box.addView(ipField)
         AlertDialog.Builder(this).setTitle(profiles[index].name).setView(box)
             .setNegativeButton("Cancel", null).setPositiveButton("Save") { _, _ ->
                 profiles[index].ip = ipField.text.toString().trim()
-                profiles[index].mac = macField.text.toString().trim().uppercase()
                 saveProfiles(); showHome()
             }.show()
     }
