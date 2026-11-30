@@ -142,18 +142,11 @@ class MainActivity : Activity() {
             saveProfiles()
         }
         while (profiles.size < 2) profiles.add(TvProfile(if (profiles.size == 0) "Back House C3" else "Front House C3"))
-        // User-confirmed Wi-Fi MAC for Back House C3. Store in profile preferences
-        // so ordinary APK updates do not require entering it again.
-        if (profiles[0].mac != "04:70:56:5B:65:32") {
-            profiles[0].mac = "04:70:56:5B:65:32"
-            saveProfiles()
-        }
-        // User-confirmed Wi-Fi MAC for Front House C3. Keep it attached only
-        // to the second profile and persist it across ordinary APK updates.
-        if (profiles[1].mac.isBlank()) {
-            profiles[1].mac = "34:19:4D:3D:01:08"
-            saveProfiles()
-        }
+        // These user-confirmed Wi-Fi MACs are the permanent identities of the TVs.
+        // Never let discovery or an IP edit silently change which TV belongs to a slot.
+        profiles[0].mac = "04:70:56:5B:65:32"
+        profiles[1].mac = "34:19:4D:3D:01:08"
+        saveProfiles()
     }
 
     private fun saveProfiles() {
@@ -400,9 +393,26 @@ class MainActivity : Activity() {
                 if (currentScreen != "discovery") return@runOnUiThread
                 root.removeAllViews()
                 addTitle("SELECT YOUR TV", if (found.isEmpty()) "No TVs found on this network" else "Choose which TV belongs in this slot")
+                val expectedMac = profiles[slot].mac.trim().uppercase().replace('-', ':')
                 found.forEach { tv ->
-                    addButton(tv.name + "\n" + tv.ip, { assignAndConnect(slot, tv) }, 58)
+                    val discoveredMac = tv.mac.trim().uppercase().replace('-', ':')
+                    val matches = discoveredMac.isNotBlank() && discoveredMac == expectedMac
+                    val owner = profiles.indexOfFirst {
+                        it.mac.trim().uppercase().replace('-', ':') == discoveredMac
+                    }
+                    val detail = when {
+                        discoveredMac.isBlank() -> "MAC UNKNOWN • cannot safely assign"
+                        matches -> "MATCHES THIS TV"
+                        owner >= 0 -> "BELONGS TO " + profiles[owner].name.uppercase()
+                        else -> "DIFFERENT / UNRECOGNIZED TV"
+                    }
+                    addButton(tv.name + "\n" + tv.ip + "\n" + (tv.mac.ifBlank { "MAC not detected" }) + "\n" + detail,
+                        {
+                            if (matches) assignAndConnect(slot, tv)
+                            else setStatus(if (discoveredMac.isBlank()) "Could not read this TV's MAC. Scan again or check Wi-Fi." else "That MAC does not belong to " + profiles[slot].name + ". Nothing was changed.")
+                        }, 66)
                 }
+                addStatus("Only a MAC match can be assigned to " + profiles[slot].name + ".")
                 addButton("SCAN AGAIN", { showDiscovery(slot) }, 40)
                 addButton("ENTER IP MANUALLY", {
                     val input = EditText(this).apply { hint = "TV IP address"; inputType = InputType.TYPE_CLASS_TEXT }
@@ -463,9 +473,24 @@ class MainActivity : Activity() {
     }
 
     private fun assignAndConnect(slot: Int, tv: FoundTv) {
+        if (slot !in profiles.indices) return
+        val expectedMac = profiles[slot].mac.trim().uppercase().replace('-', ':')
+        val actualMac = (tv.mac.ifBlank { findMac(tv.ip) ?: "" })
+            .trim().uppercase().replace('-', ':')
+        if (expectedMac.isBlank() || actualMac.isBlank()) {
+            setStatus("Could not verify this TV's MAC address. No profile changes were made. Scan again.")
+            return
+        }
+        if (actualMac != expectedMac) {
+            val otherOwner = profiles.indexOfFirst {
+                it.mac.trim().uppercase().replace('-', ':') == actualMac
+            }
+            val ownerText = if (otherOwner >= 0) profiles[otherOwner].name else "another or unknown device"
+            setStatus("MAC mismatch: this is " + ownerText + ". " + profiles[slot].name + " was not changed.")
+            return
+        }
         profiles[slot].ip = tv.ip
-        if (tv.mac.isNotBlank()) profiles[slot].mac = tv.mac
-        else if (profiles[slot].mac.isBlank()) profiles[slot].mac = findMac(tv.ip) ?: ""
+        // The MAC is the fixed identity; only the DHCP IP is refreshed here.
         saveProfiles()
         connectTo(slot)
     }
@@ -488,7 +513,12 @@ class MainActivity : Activity() {
     }
 
     private fun findMac(ip: String): String? {
-        try { InetAddress.getByName(ip).isReachable(600) } catch (_: Exception) {}
+        // Touch the TV's webOS port first so Android has a chance to populate its ARP entry.
+        try {
+            Socket().use { socket -> socket.connect(InetSocketAddress(ip, 3001), 900) }
+        } catch (_: Exception) {
+            try { InetAddress.getByName(ip).isReachable(600) } catch (_: Exception) {}
+        }
         return try {
             val lines = java.io.File("/proc/net/arp").readLines()
             val line = lines.drop(1).firstOrNull { it.trim().startsWith(ip + " ") } ?: return null
@@ -511,10 +541,13 @@ class MainActivity : Activity() {
             val found = rediscoverProfileIp(index)
             runOnUiThread {
                 if (currentScreen != "connecting" || activeIndex != index) return@runOnUiThread
-                if (found || profiles[index].ip.isNotBlank()) connectToResolved(index)
+                if (found) connectToResolved(index)
                 else {
-                    setStatus("Could not find this TV. Make sure it is on the same Wi-Fi, then scan again.")
+                    // Never use the cached IP when the profile has a known MAC:
+                    // DHCP may have reassigned that address to the other television.
+                    setStatus("Could not positively identify " + profiles[index].name + " by MAC. The saved IP was not used, to avoid connecting to the wrong TV.")
                     addButton("FIND TV AGAIN", { showDiscovery(index) })
+                    addButton("RETRY MAC SEARCH", { connectTo(index) })
                 }
             }
         }.start()
@@ -828,9 +861,8 @@ class MainActivity : Activity() {
                 )))
             }
         } catch (_: Exception) {}
-        // Unicast can help on networks that suppress broadcast forwarding, provided
-        // the router still has an ARP entry for the sleeping TV.
-        try { if (tv.ip.isNotBlank()) destinations.add(InetAddress.getByName(tv.ip)) } catch (_: Exception) {}
+        // Do not unicast to a cached IP: DHCP may have reassigned it to the other TV.
+        // The broadcast magic packet is addressed to this profile's fixed MAC.
 
         setStatus("Sending wake packets…")
         Thread {
@@ -852,14 +884,16 @@ class MainActivity : Activity() {
                 while (System.currentTimeMillis() < deadline && !ready) {
                     // The TV may have received a new DHCP address while asleep.
                     // Re-run SSDP and match its saved MAC before probing the old IP.
-                    try { rediscoverProfileIp(index) } catch (_: Exception) {}
-                    val currentIp = profiles[index].ip
-                    try {
-                        Socket().use { probe ->
-                            probe.connect(InetSocketAddress(currentIp, 3001), 900)
-                            ready = true
-                        }
-                    } catch (_: Exception) {}
+                    val matched = try { rediscoverProfileIp(index) } catch (_: Exception) { false }
+                    if (matched) {
+                        val currentIp = profiles[index].ip
+                        try {
+                            Socket().use { probe ->
+                                probe.connect(InetSocketAddress(currentIp, 3001), 900)
+                                ready = true
+                            }
+                        } catch (_: Exception) {}
+                    }
                     if (!ready) Thread.sleep(1500)
                 }
                 if (ready) {
