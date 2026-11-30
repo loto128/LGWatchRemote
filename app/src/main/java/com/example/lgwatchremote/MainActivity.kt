@@ -517,18 +517,57 @@ class MainActivity : Activity() {
     }
 
     private fun findMac(ip: String): String? {
-        // Touch the TV's webOS port first so Android has a chance to populate its ARP entry.
-        try {
-            Socket().use { socket -> socket.connect(InetSocketAddress(ip, 3001), 900) }
-        } catch (_: Exception) {
-            try { InetAddress.getByName(ip).isReachable(600) } catch (_: Exception) {}
+        // Android can restrict /proc/net/arp for ordinary apps. Prefer the kernel
+        // neighbor table exposed by "ip neigh", then fall back to /proc/net/arp.
+        // Probe the TV first so the Wi-Fi interface has a chance to resolve its
+        // Ethernet/Wi-Fi neighbor entry before reading either table.
+        fun readNeighborTable(): String? {
+            try {
+                val process = ProcessBuilder("/system/bin/ip", "neigh", "show", "to", ip)
+                    .redirectErrorStream(true).start()
+                val output = process.inputStream.bufferedReader().use { it.readText() }
+                if (!process.waitFor(1, java.util.concurrent.TimeUnit.SECONDS)) {
+                    process.destroyForcibly()
+                    return null
+                }
+                val line = output.lineSequence().firstOrNull {
+                    !it.contains("INCOMPLETE", true) && !it.contains("FAILED", true) &&
+                        it.contains("lladdr", true)
+                } ?: return null
+                return Regex("(?i)\\\\blladdr\\\\s+(([0-9a-f]{2}:){5}[0-9a-f]{2})\\\\b")
+                    .find(line)?.groupValues?.get(1)?.uppercase()
+            } catch (_: Exception) { return null }
         }
-        return try {
-            val lines = java.io.File("/proc/net/arp").readLines()
-            val line = lines.drop(1).firstOrNull { it.trim().startsWith(ip + " ") } ?: return null
-            val mac = line.trim().split(Regex("\\s+")).getOrNull(3) ?: return null
-            if (mac.matches(Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")) && mac != "00:00:00:00:00:00") mac.uppercase() else null
-        } catch (_: Exception) { null }
+
+        fun readProcArp(): String? {
+            return try {
+                val line = java.io.File("/proc/net/arp").readLines().drop(1)
+                    .firstOrNull { it.trim().split(Regex("\\\\s+")).firstOrNull() == ip }
+                    ?: return null
+                val fields = line.trim().split(Regex("\\\\s+"))
+                val mac = fields.getOrNull(3) ?: return null
+                if (mac.matches(Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")) &&
+                    mac != "00:00:00:00:00:00") mac.uppercase() else null
+            } catch (_: Exception) { null }
+        }
+
+        // Retry briefly: the first TCP attempt may only trigger ARP resolution.
+        repeat(4) {
+            for (port in intArrayOf(80, 3001)) {
+                try {
+                    Socket().use { socket ->
+                        socket.connect(InetSocketAddress(ip, port), 500)
+                    }
+                } catch (_: Exception) {}
+            }
+            val mac = readNeighborTable() ?: readProcArp()
+            if (mac != null) return mac
+            try { Thread.sleep(180) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+        }
+        return null
     }
 
     private fun connectTo(index: Int) {
