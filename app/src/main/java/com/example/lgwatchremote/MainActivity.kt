@@ -575,6 +575,7 @@ class MainActivity : Activity() {
     private fun connectTo(index: Int) {
         if (index !in profiles.indices) return
         val profile = profiles[index]
+        activeIndex = index
         if (profile.key.isBlank()) {
             if (profile.ip.isBlank()) showDiscovery(index) else connectToResolved(index)
             return
