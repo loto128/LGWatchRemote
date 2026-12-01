@@ -33,6 +33,9 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -311,12 +314,18 @@ class MainActivity : Activity() {
         profiles.forEachIndexed { index, profile ->
             if (profile.ip.isBlank()) return@forEachIndexed
             Thread {
-                val isOn = try {
-                    Socket().use { socket ->
-                        socket.connect(InetSocketAddress(profile.ip, 3001), 900)
-                        true
-                    }
-                } catch (_: Exception) { false }
+                // For paired TVs, require the TV-specific key rather than treating
+                // an open TCP port as proof that the television is awake.
+                val isOn = if (profile.key.isNotBlank()) {
+                    verifyTvKey(profile.ip, profile.key)
+                } else {
+                    try {
+                        Socket().use { socket ->
+                            socket.connect(InetSocketAddress(profile.ip, 3001), 900)
+                            true
+                        }
+                    } catch (_: Exception) { false }
+                }
                 runOnUiThread {
                     val changed = tvPowerStates.getOrElse(index) { false } != isOn
                     setTvPowerState(index, isOn)
@@ -366,7 +375,7 @@ class MainActivity : Activity() {
             inputType = InputType.TYPE_CLASS_TEXT
         }
         box.addView(text("Fixed TV identity: " + profiles[index].mac, 12f))
-        box.addView(text("The app refreshes the IP automatically by matching this MAC address.", 11f))
+        box.addView(text("The app recognizes this TV using its saved webOS pairing key and refreshes its IP automatically. The fixed MAC is used for Wake-on-LAN.", 11f))
         box.addView(ipField)
         AlertDialog.Builder(this).setTitle(profiles[index].name).setView(box)
             .setNegativeButton("Cancel", null).setPositiveButton("Save") { _, _ ->
@@ -378,7 +387,7 @@ class MainActivity : Activity() {
     private fun showDiscovery(slot: Int) {
         currentScreen = "discovery"; statusView = null
         val view = makeRoot()
-        addTitle("FIND YOUR TV", "Looking for LG TVs on your Wi-Fi…")
+        addTitle("FIND YOUR TV", "Searching for LG TVs on your Wi-Fi…")
         addStatus("Searching your local network")
         addButton("SCAN AGAIN", { showDiscovery(slot) }, 40)
         addButton("ENTER IP MANUALLY", {
@@ -386,48 +395,46 @@ class MainActivity : Activity() {
             AlertDialog.Builder(this).setTitle("TV network address").setView(input)
                 .setNegativeButton("Cancel", null).setPositiveButton("Continue") { _, _ ->
                     val ip = input.text.toString().trim()
-                    if (ip.isNotBlank()) assignAndConnect(slot, FoundTv(ip, "LG webOS TV"))
+                    if (ip.isNotBlank()) {
+                        AlertDialog.Builder(this).setTitle("Use this TV?")
+                            .setMessage("Assign " + ip + " to " + profiles[slot].name + "?")
+                            .setNegativeButton("Cancel", null)
+                            .setPositiveButton("Use TV") { _, _ -> assignAndConnect(slot, FoundTv(ip, "LG webOS TV")) }
+                            .show()
+                    }
                 }.show()
         }, 40)
         addButton("BACK", { showHome() }, 40)
         setContentView(view)
         Thread {
             val found = discoverTvs()
+            val savedKey = profiles.getOrNull(slot)?.key.orEmpty()
+            // A previously paired TV proves its identity by accepting that profile's
+            // webOS client key. Discovery never attempts to read an Android ARP MAC.
+            val keyedMatch = if (savedKey.isNotBlank())
+                found.firstOrNull { verifyTvKey(it.ip, savedKey) } else null
             runOnUiThread {
                 if (currentScreen != "discovery") return@runOnUiThread
-                root.removeAllViews()
-                addTitle("SELECT YOUR TV", if (found.isEmpty()) "No TVs found on this network" else "Choose the physical TV for this profile")
-                val expectedMac = profiles[slot].mac.trim().uppercase().replace('-', ':')
-                found.forEach { tv ->
-                    val discoveredMac = tv.mac.trim().uppercase().replace('-', ':')
-                    val matches = discoveredMac.isNotBlank() && discoveredMac == expectedMac
-                    val knownOther = discoveredMac.isNotBlank() && profiles.any {
-                        it.mac.trim().uppercase().replace('-', ':') == discoveredMac &&
-                            it.mac.trim().uppercase().replace('-', ':') != expectedMac
-                    }
-                    val detail = when {
-                        matches -> "MAC MATCH"
-                        knownOther -> "BELONGS TO OTHER TV"
-                        discoveredMac.isBlank() -> "MAC UNAVAILABLE • TAP TO CONFIRM THIS TV"
-                        else -> "UNRECOGNIZED MAC • CANNOT AUTO-ASSIGN"
-                    }
-                    addButton(tv.name + "\\n" + tv.ip + "\\n" +
-                        (tv.mac.ifBlank { "MAC not available" }) + "\\n" + detail, {
-                        when {
-                            matches -> assignAndConnect(slot, tv)
-                            knownOther -> setStatus("That MAC belongs to the other saved TV. Nothing was changed.")
-                            discoveredMac.isBlank() -> AlertDialog.Builder(this)
-                                .setTitle("Use this TV?")
-                                .setMessage("You selected " + tv.name + " at " + tv.ip + " for " +
-                                    profiles[slot].name + ". The watch cannot read its MAC address, so this choice will be saved by IP. Make sure this is the correct physical TV.")
-                                .setNegativeButton("Cancel", null)
-                                .setPositiveButton("Use this TV") { _, _ -> assignAndConnect(slot, tv) }
-                                .show()
-                            else -> setStatus("This TV's MAC does not match " + profiles[slot].name + ". Nothing was changed.")
-                        }
-                    }, 66)
+                if (keyedMatch != null) {
+                    setStatus("Recognized " + profiles[slot].name + ". Connecting…")
+                    assignAndConnect(slot, keyedMatch)
+                    return@runOnUiThread
                 }
-                addStatus("If MAC detection is unavailable, select the correct physical TV and confirm. Its fixed MAC is still used for Wake-on-LAN.")
+                root.removeAllViews()
+                addTitle("SELECT YOUR TV", if (found.isEmpty()) "No LG TVs found on this network" else "Choose the physical TV for this profile")
+                found.forEach { tv ->
+                    addButton(tv.name + "\n" + tv.ip, {
+                        AlertDialog.Builder(this).setTitle("Use this TV?")
+                            .setMessage("You selected " + tv.name + " at " + tv.ip + " for " +
+                                profiles[slot].name + ". Confirm that this is the correct physical TV.")
+                            .setNegativeButton("Cancel", null)
+                            .setPositiveButton("Use this TV") { _, _ -> assignAndConnect(slot, tv) }
+                            .show()
+                    }, 58)
+                }
+                addStatus(if (savedKey.isNotBlank())
+                    "No saved pairing key matched. Select the correct TV, or use RE-PAIR in TV Settings if its pairing was reset."
+                    else "First-time setup: select the correct physical TV. Its pairing key will identify it automatically next time.")
                 addButton("SCAN AGAIN", { showDiscovery(slot) }, 40)
                 addButton("ENTER IP MANUALLY", {
                     val input = EditText(this).apply { hint = "TV IP address"; inputType = InputType.TYPE_CLASS_TEXT }
@@ -435,10 +442,10 @@ class MainActivity : Activity() {
                         .setNegativeButton("Cancel", null).setPositiveButton("Continue") { _, _ ->
                             val ip = input.text.toString().trim()
                             if (ip.isNotBlank()) {
-                                AlertDialog.Builder(this).setTitle("Use this IP?")
+                                AlertDialog.Builder(this).setTitle("Use this TV?")
                                     .setMessage("Assign " + ip + " to " + profiles[slot].name + "?")
                                     .setNegativeButton("Cancel", null)
-                                    .setPositiveButton("Use IP") { _, _ -> assignAndConnect(slot, FoundTv(ip, "LG webOS TV")) }
+                                    .setPositiveButton("Use TV") { _, _ -> assignAndConnect(slot, FoundTv(ip, "LG webOS TV")) }
                                     .show()
                             }
                         }.show()
@@ -472,8 +479,7 @@ class MainActivity : Activity() {
                         val ip = packet.address.hostAddress ?: continue
                         if (found.containsKey(ip)) continue
                         val name = readTvName(location) ?: "LG webOS TV"
-                        val mac = findMac(ip) ?: ""
-                        found[ip] = FoundTv(ip, name, mac)
+                        found[ip] = FoundTv(ip, name)
                     } catch (_: java.net.SocketTimeoutException) {}
                 }
             }
@@ -495,40 +501,70 @@ class MainActivity : Activity() {
 
     private fun assignAndConnect(slot: Int, tv: FoundTv) {
         if (slot !in profiles.indices) return
-        val expectedMac = profiles[slot].mac.trim().uppercase().replace('-', ':')
-        val actualMac = tv.mac.trim().uppercase().replace('-', ':')
-        // If discovery supplies a MAC, enforce the permanent profile identity.
-        // If Android supplies no MAC, the user's explicit selection/confirmation
-        // is the identity decision; never rewrite the profile's known MAC.
-        if (actualMac.isNotBlank() && actualMac != expectedMac) {
-            val otherOwner = profiles.indexOfFirst {
-                it.mac.trim().uppercase().replace('-', ':') == actualMac
-            }
-            val ownerText = if (otherOwner >= 0) profiles[otherOwner].name else "an unrecognized device"
-            setStatus("MAC mismatch: this is " + ownerText + ". " + profiles[slot].name + " was not changed.")
-            return
-        }
         if (tv.ip.isBlank()) {
             setStatus("No IP address was found for this TV.")
             return
         }
+        // The MAC is fixed in the profile and is never learned from discovery.
+        // The selected IP is verified by the saved webOS key on subsequent connects.
         profiles[slot].ip = tv.ip
-        // MAC remains fixed in the profile. The explicitly selected IP is used
-        // for SSAP; that TV's own webOS client key authenticates the pairing.
         saveProfiles()
         connectToResolved(slot)
     }
 
-    // SSDP discovery is used to recover a TV's current DHCP address. The saved
-    // Wi-Fi MAC identifies which of the discovered LG TVs belongs to this profile.
+    // Verify that a candidate IP belongs to a previously paired TV by presenting
+    // that profile's saved webOS client key. A different/new key is never accepted
+    // as proof and is never written over the saved key.
+    private fun verifyTvKey(ip: String, savedKey: String): Boolean {
+        if (ip.isBlank() || savedKey.isBlank()) return false
+        val finished = CountDownLatch(1)
+        val matches = AtomicBoolean(false)
+        val request = try { Request.Builder().url("wss://" + ip + ":3001").build() }
+            catch (_: Exception) { return false }
+        val probe = client.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val payload = JSONObject().put("pairingType", "PROMPT")
+                    .put("manifest", manifest()).put("client-key", savedKey)
+                webSocket.send(JSONObject().put("type", "register")
+                    .put("id", "identity_probe").put("payload", payload).toString())
+            }
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                try {
+                    val obj = JSONObject(text)
+                    when (obj.optString("type")) {
+                        "registered" -> {
+                            val returnedKey = obj.optJSONObject("payload")?.optString("client-key")
+                            matches.set(!returnedKey.isNullOrBlank() && returnedKey == savedKey)
+                            finished.countDown()
+                            webSocket.close(1000, "identity check complete")
+                        }
+                        "error" -> {
+                            finished.countDown()
+                            webSocket.close(1000, "identity check rejected")
+                        }
+                    }
+                } catch (_: Exception) { finished.countDown() }
+            }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                finished.countDown()
+            }
+        })
+        val completed = try { finished.await(4500, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!completed) probe.cancel()
+        return completed && matches.get()
+    }
+
+    // SSDP supplies candidate IP addresses. The saved webOS pairing key, not an
+    // Android ARP/MAC lookup, identifies which candidate belongs to this profile.
     private fun rediscoverProfileIp(index: Int): Boolean {
         if (index !in profiles.indices) return false
         val profile = profiles[index]
-        val wantedMac = profile.mac.trim().uppercase().replace('-', ':')
-        if (wantedMac.isBlank()) return false
-        val match = discoverTvs().firstOrNull {
-            it.mac.isNotBlank() && it.mac.uppercase().replace('-', ':') == wantedMac
-        } ?: return false
+        if (profile.key.isBlank()) return false
+        val candidates = discoverTvs()
+        val match = candidates.firstOrNull { verifyTvKey(it.ip, profile.key) } ?: return false
         if (profile.ip != match.ip) {
             profile.ip = match.ip
             saveProfiles()
@@ -536,69 +572,28 @@ class MainActivity : Activity() {
         return true
     }
 
-    private fun findMac(ip: String): String? {
-        // Android can restrict /proc/net/arp for ordinary apps. Prefer the kernel
-        // neighbor table exposed by "ip neigh", then fall back to /proc/net/arp.
-        // Probe the TV first so the Wi-Fi interface has a chance to resolve its
-        // Ethernet/Wi-Fi neighbor entry before reading either table.
-        fun readNeighborTable(): String? {
-            try {
-                val process = ProcessBuilder("/system/bin/ip", "neigh", "show", "to", ip)
-                    .redirectErrorStream(true).start()
-                val output = process.inputStream.bufferedReader().use { it.readText() }
-                if (!process.waitFor(1, java.util.concurrent.TimeUnit.SECONDS)) {
-                    process.destroyForcibly()
-                    return null
-                }
-                val line = output.lineSequence().firstOrNull {
-                    !it.contains("INCOMPLETE", true) && !it.contains("FAILED", true) &&
-                        it.contains("lladdr", true)
-                } ?: return null
-                val fields = line.trim().split(Regex("\\s+"))
-                val macIndex = fields.indexOfFirst { it.equals("lladdr", true) } + 1
-                val mac = fields.getOrNull(macIndex) ?: return null
-                return if (mac.matches(Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")))
-                    mac.uppercase() else null
-            } catch (_: Exception) { return null }
-        }
-
-        fun readProcArp(): String? {
-            return try {
-                val line = java.io.File("/proc/net/arp").readLines().drop(1)
-                    .firstOrNull { it.trim().split(Regex("\\s+")).firstOrNull() == ip }
-                    ?: return null
-                val fields = line.trim().split(Regex("\\s+"))
-                val mac = fields.getOrNull(3) ?: return null
-                if (mac.matches(Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")) &&
-                    mac != "00:00:00:00:00:00") mac.uppercase() else null
-            } catch (_: Exception) { null }
-        }
-
-        // Retry briefly: the first TCP attempt may only trigger ARP resolution.
-        repeat(4) {
-            for (port in intArrayOf(80, 3001)) {
-                try {
-                    Socket().use { socket ->
-                        socket.connect(InetSocketAddress(ip, port), 500)
-                    }
-                } catch (_: Exception) {}
-            }
-            val mac = readNeighborTable() ?: readProcArp()
-            if (mac != null) return mac
-            try { Thread.sleep(180) } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return null
-            }
-        }
-        return null
-    }
-
     private fun connectTo(index: Int) {
         if (index !in profiles.indices) return
-        // Do not require Android's restricted ARP/neighbour-table interfaces.
-        // The IP was explicitly selected during discovery; webOS pairing keys
-        // provide a second, TV-specific check when an existing pairing is used.
-        connectToResolved(index)
+        val profile = profiles[index]
+        if (profile.key.isBlank()) {
+            if (profile.ip.isBlank()) showDiscovery(index) else connectToResolved(index)
+            return
+        }
+        currentScreen = "connecting"
+        statusView = null
+        val view = makeRoot()
+        addTitle("FINDING TV", profile.name)
+        addStatus("Verifying the saved pairing key…")
+        addButton("CANCEL", { showHome() })
+        setContentView(view)
+        Thread {
+            var found = !profile.ip.isBlank() && verifyTvKey(profile.ip, profile.key)
+            if (!found) found = rediscoverProfileIp(index)
+            runOnUiThread {
+                if (currentScreen != "connecting" || activeIndex != -1 && activeIndex != index) return@runOnUiThread
+                if (found) connectToResolved(index) else showDiscovery(index)
+            }
+        }.start()
     }
 
     private fun connectToResolved(index: Int) {
@@ -627,18 +622,23 @@ class MainActivity : Activity() {
                     when (obj.optString("type")) {
                         "registered" -> {
                             val key = obj.optJSONObject("payload")?.optString("client-key")
-                            if (!key.isNullOrBlank() && key != "null") {
-                                tv.key = key; saveProfiles()
+                            if (tv.key.isNotBlank() && key != tv.key) {
+                                setTvPowerState(index, false)
+                                webSocket.close(1008, "pairing key did not match this TV")
+                                setStatus("This IP did not authenticate as " + tv.name + ". Find the TV again.")
+                                runOnUiThread {
+                                    if (currentScreen == "connecting" && activeIndex == index)
+                                        addButton("FIND TV AGAIN", { showDiscovery(index) })
+                                }
+                                return
+                            }
+                            if (tv.key.isBlank() && !key.isNullOrBlank() && key != "null") {
+                                tv.key = key
+                                saveProfiles()
                             }
                             requestPointer(webSocket)
                             setTvPowerState(index, true)
                             runOnUiThread { showRemote("Connected to " + tv.name) }
-                            Thread {
-                                if (tv.mac.isBlank()) {
-                                    val mac = findMac(tv.ip)
-                                    if (mac != null) { tv.mac = mac; saveProfiles() }
-                                }
-                            }.start()
                         }
                         "response" -> {
                             val payload = obj.optJSONObject("payload")
