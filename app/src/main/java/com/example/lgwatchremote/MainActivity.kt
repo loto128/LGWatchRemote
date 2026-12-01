@@ -317,7 +317,9 @@ class MainActivity : Activity() {
                 // For paired TVs, require the TV-specific key rather than treating
                 // an open TCP port as proof that the television is awake.
                 val isOn = if (profile.key.isNotBlank()) {
-                    verifyTvKey(profile.ip, profile.key)
+                    // If DHCP changed the address, search for the same paired TV
+                    // before deciding it is offline.
+                    verifyTvKey(profile.ip, profile.key) || rediscoverProfileIp(index)
                 } else {
                     try {
                         Socket().use { socket ->
