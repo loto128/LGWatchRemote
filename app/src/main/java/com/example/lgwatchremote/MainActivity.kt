@@ -942,9 +942,11 @@ class MainActivity : Activity() {
                 var ready = false
                 val deadline = System.currentTimeMillis() + 30000
                 while (System.currentTimeMillis() < deadline && !ready) {
-                    // The TV may have received a new DHCP address while asleep.
-                    // Re-run SSDP and match its saved MAC before probing the old IP.
-                    val matched = try { rediscoverProfileIp(index) } catch (_: Exception) { false }
+                    // Paired TVs are located by their saved webOS key. Before
+                    // first pairing there is no key yet, so probe the manually saved IP.
+                    val matched = try {
+                        if (tv.key.isNotBlank()) rediscoverProfileIp(index) else tv.ip.isNotBlank()
+                    } catch (_: Exception) { false }
                     if (matched) {
                         val currentIp = profiles[index].ip
                         try {
