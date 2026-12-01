@@ -396,34 +396,51 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (currentScreen != "discovery") return@runOnUiThread
                 root.removeAllViews()
-                addTitle("SELECT YOUR TV", if (found.isEmpty()) "No TVs found on this network" else "Choose which TV belongs in this slot")
+                addTitle("SELECT YOUR TV", if (found.isEmpty()) "No TVs found on this network" else "Choose the physical TV for this profile")
                 val expectedMac = profiles[slot].mac.trim().uppercase().replace('-', ':')
                 found.forEach { tv ->
                     val discoveredMac = tv.mac.trim().uppercase().replace('-', ':')
                     val matches = discoveredMac.isNotBlank() && discoveredMac == expectedMac
-                    val owner = profiles.indexOfFirst {
-                        it.mac.trim().uppercase().replace('-', ':') == discoveredMac
+                    val knownOther = discoveredMac.isNotBlank() && profiles.any {
+                        it.mac.trim().uppercase().replace('-', ':') == discoveredMac &&
+                            it.mac.trim().uppercase().replace('-', ':') != expectedMac
                     }
                     val detail = when {
-                        discoveredMac.isBlank() -> "MAC UNKNOWN • cannot safely assign"
-                        matches -> "MATCHES THIS TV"
-                        owner >= 0 -> "BELONGS TO " + profiles[owner].name.uppercase()
-                        else -> "DIFFERENT / UNRECOGNIZED TV"
+                        matches -> "MAC MATCH"
+                        knownOther -> "BELONGS TO OTHER TV"
+                        discoveredMac.isBlank() -> "MAC UNAVAILABLE • TAP TO CONFIRM THIS TV"
+                        else -> "UNRECOGNIZED MAC • CANNOT AUTO-ASSIGN"
                     }
-                    addButton(tv.name + "\n" + tv.ip + "\n" + (tv.mac.ifBlank { "MAC not detected" }) + "\n" + detail,
-                        {
-                            if (matches) assignAndConnect(slot, tv)
-                            else setStatus(if (discoveredMac.isBlank()) "Could not read this TV's MAC. Scan again or check Wi-Fi." else "That MAC does not belong to " + profiles[slot].name + ". Nothing was changed.")
-                        }, 66)
+                    addButton(tv.name + "\\n" + tv.ip + "\\n" +
+                        (tv.mac.ifBlank { "MAC not available" }) + "\\n" + detail, {
+                        when {
+                            matches -> assignAndConnect(slot, tv)
+                            knownOther -> setStatus("That MAC belongs to the other saved TV. Nothing was changed.")
+                            discoveredMac.isBlank() -> AlertDialog.Builder(this)
+                                .setTitle("Use this TV?")
+                                .setMessage("You selected " + tv.name + " at " + tv.ip + " for " +
+                                    profiles[slot].name + ". The watch cannot read its MAC address, so this choice will be saved by IP. Make sure this is the correct physical TV.")
+                                .setNegativeButton("Cancel", null)
+                                .setPositiveButton("Use this TV") { _, _ -> assignAndConnect(slot, tv) }
+                                .show()
+                            else -> setStatus("This TV's MAC does not match " + profiles[slot].name + ". Nothing was changed.")
+                        }
+                    }, 66)
                 }
-                addStatus("Only a MAC match can be assigned to " + profiles[slot].name + ".")
+                addStatus("If MAC detection is unavailable, select the correct physical TV and confirm. Its fixed MAC is still used for Wake-on-LAN.")
                 addButton("SCAN AGAIN", { showDiscovery(slot) }, 40)
                 addButton("ENTER IP MANUALLY", {
                     val input = EditText(this).apply { hint = "TV IP address"; inputType = InputType.TYPE_CLASS_TEXT }
                     AlertDialog.Builder(this).setTitle("TV network address").setView(input)
                         .setNegativeButton("Cancel", null).setPositiveButton("Continue") { _, _ ->
                             val ip = input.text.toString().trim()
-                            if (ip.isNotBlank()) assignAndConnect(slot, FoundTv(ip, "LG webOS TV"))
+                            if (ip.isNotBlank()) {
+                                AlertDialog.Builder(this).setTitle("Use this IP?")
+                                    .setMessage("Assign " + ip + " to " + profiles[slot].name + "?")
+                                    .setNegativeButton("Cancel", null)
+                                    .setPositiveButton("Use IP") { _, _ -> assignAndConnect(slot, FoundTv(ip, "LG webOS TV")) }
+                                    .show()
+                            }
                         }.show()
                 }, 40)
                 addButton("BACK", { showHome() }, 40)
@@ -479,24 +496,27 @@ class MainActivity : Activity() {
     private fun assignAndConnect(slot: Int, tv: FoundTv) {
         if (slot !in profiles.indices) return
         val expectedMac = profiles[slot].mac.trim().uppercase().replace('-', ':')
-        val actualMac = (tv.mac.ifBlank { findMac(tv.ip) ?: "" })
-            .trim().uppercase().replace('-', ':')
-        if (expectedMac.isBlank() || actualMac.isBlank()) {
-            setStatus("Could not verify this TV's MAC address. No profile changes were made. Scan again.")
-            return
-        }
-        if (actualMac != expectedMac) {
+        val actualMac = tv.mac.trim().uppercase().replace('-', ':')
+        // If discovery supplies a MAC, enforce the permanent profile identity.
+        // If Android supplies no MAC, the user's explicit selection/confirmation
+        // is the identity decision; never rewrite the profile's known MAC.
+        if (actualMac.isNotBlank() && actualMac != expectedMac) {
             val otherOwner = profiles.indexOfFirst {
                 it.mac.trim().uppercase().replace('-', ':') == actualMac
             }
-            val ownerText = if (otherOwner >= 0) profiles[otherOwner].name else "another or unknown device"
+            val ownerText = if (otherOwner >= 0) profiles[otherOwner].name else "an unrecognized device"
             setStatus("MAC mismatch: this is " + ownerText + ". " + profiles[slot].name + " was not changed.")
             return
         }
+        if (tv.ip.isBlank()) {
+            setStatus("No IP address was found for this TV.")
+            return
+        }
         profiles[slot].ip = tv.ip
-        // The MAC is the fixed identity; only the DHCP IP is refreshed here.
+        // MAC remains fixed in the profile. The explicitly selected IP is used
+        // for SSAP; that TV's own webOS client key authenticates the pairing.
         saveProfiles()
-        connectTo(slot)
+        connectToResolved(slot)
     }
 
     // SSDP discovery is used to recover a TV's current DHCP address. The saved
@@ -575,28 +595,10 @@ class MainActivity : Activity() {
 
     private fun connectTo(index: Int) {
         if (index !in profiles.indices) return
-        activeIndex = index
-        currentScreen = "connecting"
-        statusView = null
-        val loading = makeRoot()
-        addTitle("FINDING TV", profiles[index].name)
-        addStatus("Checking the saved address and searching by MAC…")
-        addButton("CANCEL", { showHome() })
-        setContentView(loading)
-        Thread {
-            val found = rediscoverProfileIp(index)
-            runOnUiThread {
-                if (currentScreen != "connecting" || activeIndex != index) return@runOnUiThread
-                if (found) connectToResolved(index)
-                else {
-                    // Never use the cached IP when the profile has a known MAC:
-                    // DHCP may have reassigned that address to the other television.
-                    setStatus("Could not positively identify " + profiles[index].name + " by MAC. The saved IP was not used, to avoid connecting to the wrong TV.")
-                    addButton("FIND TV AGAIN", { showDiscovery(index) })
-                    addButton("RETRY MAC SEARCH", { connectTo(index) })
-                }
-            }
-        }.start()
+        // Do not require Android's restricted ARP/neighbour-table interfaces.
+        // The IP was explicitly selected during discovery; webOS pairing keys
+        // provide a second, TV-specific check when an existing pairing is used.
+        connectToResolved(index)
     }
 
     private fun connectToResolved(index: Int) {
@@ -658,13 +660,24 @@ class MainActivity : Activity() {
                                 runOnUiThread { volumeArc?.setVolume(currentVolume, muted) }
                             }
                         }
-                        "error" -> setStatus("TV error: " + obj.optString("error"))
+                        "error" -> {
+                            setStatus("TV error: " + obj.optString("error"))
+                            runOnUiThread {
+                                if (currentScreen == "connecting" && activeIndex == index)
+                                    addButton("FIND TV AGAIN", { showDiscovery(index) })
+                            }
+                        }
                     }
                 } catch (_: Exception) { setStatus("Could not read the TV response") }
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 setTvPowerState(index, false)
-                setStatus("Connection failed. Check the TV is on and both devices share Wi-Fi.")
+                runOnUiThread {
+                    if (currentScreen == "connecting" && activeIndex == index) {
+                        setStatus("Connection failed. Check the TV is on and both devices share Wi-Fi.")
+                        addButton("FIND TV AGAIN", { showDiscovery(index) })
+                    }
+                }
             }
         })
     }
