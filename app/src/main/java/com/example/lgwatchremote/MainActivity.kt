@@ -126,7 +126,8 @@ class MainActivity : Activity() {
                 }
             }
             override fun onUnavailable() {
-                setStatus("Wi-Fi is unavailable. Check the watch's saved Wi-Fi network.")
+                wifiNetworkCallback = null
+                setStatus("Wi-Fi is unavailable. Check the watch's saved Wi-Fi network, then try again.")
             }
         }
         wifiNetworkCallback = callback
@@ -207,6 +208,11 @@ class MainActivity : Activity() {
             saveProfiles()
         }
         while (profiles.size < 2) profiles.add(TvProfile(if (profiles.size == 0) "Back House C3" else "Front House C3"))
+        // Keep pairing keys in their own preference entries as well as in the
+        // profile JSON. This protects them if profile metadata is rewritten.
+        profiles.forEachIndexed { i, profile ->
+            profile.key = prefs.getString("tv_key_" + i, profile.key).orEmpty()
+        }
         // These user-confirmed Wi-Fi MACs are the permanent identities of the TVs.
         // Never let discovery or an IP edit silently change which TV belongs to a slot.
         profiles[0].mac = "04:70:56:5B:65:32"
@@ -219,8 +225,11 @@ class MainActivity : Activity() {
         profiles.forEach { p ->
             arr.put(JSONObject().put("name", p.name).put("ip", p.ip).put("mac", p.mac).put("key", p.key))
         }
-        // Pairing keys must be durably written as soon as the TV issues them.
-        prefs.edit().putString("profiles", arr.toString()).commit()
+        // Pairing keys are duplicated in dedicated slots and committed synchronously
+        // as soon as the TV issues them. Ordinary profile edits cannot drop a key.
+        val editor = prefs.edit().putString("profiles", arr.toString())
+        profiles.forEachIndexed { i, profile -> editor.putString("tv_key_" + i, profile.key) }
+        editor.commit()
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density + 0.5f).toInt()
@@ -599,7 +608,10 @@ class MainActivity : Activity() {
                     when (obj.optString("type")) {
                         "registered" -> {
                             val returnedKey = obj.optJSONObject("payload")?.optString("client-key")
-                            matches.set(!returnedKey.isNullOrBlank() && returnedKey == savedKey)
+                            // A successful 'registered' acknowledgement proves the
+                            // supplied key was accepted. Some firmware omits the key
+                            // from the acknowledgement; only reject an explicit mismatch.
+                            matches.set(returnedKey.isNullOrBlank() || returnedKey == savedKey)
                             finished.countDown()
                             webSocket.close(1000, "identity check complete")
                         }
@@ -688,7 +700,9 @@ class MainActivity : Activity() {
                     when (obj.optString("type")) {
                         "registered" -> {
                             val key = obj.optJSONObject("payload")?.optString("client-key")
-                            if (tv.key.isNotBlank() && key != tv.key) {
+                            // Treat the TV's 'registered' message as acceptance when
+                            // firmware omits the echoed key; reject only an explicit mismatch.
+                            if (tv.key.isNotBlank() && !key.isNullOrBlank() && key != tv.key) {
                                 setTvPowerState(index, false)
                                 webSocket.close(1008, "pairing key did not match this TV")
                                 setStatus("This IP did not authenticate as " + tv.name + ". Find the TV again.")
@@ -998,6 +1012,7 @@ class MainActivity : Activity() {
     private fun wakeTv(index: Int) {
         if (index !in profiles.indices) return
         activeIndex = index
+        if (wifiNetwork == null) requestWatchWifi()
         val tv = profiles[index]
         val mac = tv.mac.trim()
         val bytes = mac.split(":", "-").mapNotNull { it.toIntOrNull(16) }
