@@ -8,6 +8,10 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.net.wifi.WifiManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Bundle
 import android.os.Build
 import android.window.OnBackInvokedCallback
@@ -57,6 +61,9 @@ class MainActivity : Activity() {
     private var currentScreen = "home"
     private var currentVolume = 0
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var wifiNetwork: Network? = null
+    private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var wifiRequestManager: ConnectivityManager? = null
     private var volumeQueryRunnable: Runnable? = null
     private var muted = false
     private var ssap: WebSocket? = null
@@ -92,6 +99,61 @@ class MainActivity : Activity() {
                     } else saved == digest
                 } catch (_: Exception) { false }
             }.build()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        requestWatchWifi()
+    }
+
+    private fun requestWatchWifi() {
+        if (wifiNetworkCallback != null) return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        wifiRequestManager = cm
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                wifiNetwork = network
+                // Keep local TV traffic on the watch's Wi-Fi LAN rather than a
+                // phone-proxied, cellular, or otherwise battery-selected route.
+                cm.bindProcessToNetwork(network)
+                setStatus("Wi-Fi connected. Ready to reach your TVs.")
+            }
+            override fun onLost(network: Network) {
+                if (wifiNetwork == network) {
+                    wifiNetwork = null
+                    cm.bindProcessToNetwork(null)
+                    setStatus("Wi-Fi connection lost. Reconnecting…")
+                }
+            }
+            override fun onUnavailable() {
+                setStatus("Wi-Fi is unavailable. Check the watch's saved Wi-Fi network.")
+            }
+        }
+        wifiNetworkCallback = callback
+        try {
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            cm.requestNetwork(request, callback, 20000)
+        } catch (e: Exception) {
+            wifiNetworkCallback = null
+            setStatus("Could not request watch Wi-Fi: " + (e.message ?: "network error"))
+        }
+    }
+
+    override fun onStop() {
+        val cm = wifiRequestManager
+        val callback = wifiNetworkCallback
+        if (cm != null && callback != null) {
+            try { cm.unregisterNetworkCallback(callback) } catch (_: Exception) {}
+        }
+        if (cm != null && wifiNetwork != null) {
+            try { cm.bindProcessToNetwork(null) } catch (_: Exception) {}
+        }
+        wifiNetwork = null
+        wifiNetworkCallback = null
+        wifiRequestManager = null
+        super.onStop()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -157,7 +219,8 @@ class MainActivity : Activity() {
         profiles.forEach { p ->
             arr.put(JSONObject().put("name", p.name).put("ip", p.ip).put("mac", p.mac).put("key", p.key))
         }
-        prefs.edit().putString("profiles", arr.toString()).apply()
+        // Pairing keys must be durably written as soon as the TV issues them.
+        prefs.edit().putString("profiles", arr.toString()).commit()
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density + 0.5f).toInt()
@@ -889,27 +952,19 @@ class MainActivity : Activity() {
 
     private fun wakeTv() = wakeTv(activeIndex)
 
-    private fun wakeTv(index: Int) {
-        if (index !in profiles.indices) return
-        activeIndex = index
-        val tv = profiles[index]
-        val mac = tv.mac.trim()
-        val bytes = mac.split(":", "-").mapNotNull { it.toIntOrNull(16) }
-        if (bytes.size != 6) {
-            AlertDialog.Builder(this)
-                .setTitle("TV MAC address needed")
-                .setMessage("Wake-on-LAN needs this TV's Wi-Fi MAC address. In the TP-Link Deco app, open this TV (LGwebOSTV), copy its MAC address, then enter it under TV Settings.")
-                .setPositiveButton("ENTER MAC") { _, _ -> editNetwork(index) }
-                .setNegativeButton("Cancel", null)
-                .show()
-            return
+    private fun awaitWatchWifi(timeoutMs: Long): Network? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            wifiNetwork?.let { return it }
+            try { Thread.sleep(250) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
         }
-        val packet = ByteArray(102)
-        for (i in 0..5) packet[i] = 0xff.toByte()
-        for (i in 0 until 16) for (j in 0..5) packet[6 + i * 6 + j] = bytes[j].toByte()
+        return wifiNetwork
+    }
 
-        // Use the active Wi-Fi subnet's directed broadcast as well as the limited
-        // broadcast. Routers/mesh systems often handle these differently.
+    private fun sendWakePackets(network: Network, packet: ByteArray) {
         val destinations = linkedSetOf<InetAddress>()
         destinations.add(InetAddress.getByName("255.255.255.255"))
         try {
@@ -923,50 +978,91 @@ class MainActivity : Activity() {
                 )))
             }
         } catch (_: Exception) {}
-        // Do not unicast to a cached IP: DHCP may have reassigned it to the other TV.
-        // The broadcast magic packet is addressed to this profile's fixed MAC.
 
-        setStatus("Sending wake packets…")
+        DatagramSocket().use { socket ->
+            socket.broadcast = true
+            // Explicitly bind the UDP socket to Wi-Fi. Without this, Wear OS can
+            // route the packet over its phone proxy or another default network.
+            network.bindSocket(socket)
+            repeat(3) {
+                for (destination in destinations) {
+                    for (port in intArrayOf(9, 7)) {
+                        socket.send(DatagramPacket(packet, packet.size, destination, port))
+                    }
+                }
+                if (it < 2) Thread.sleep(250)
+            }
+        }
+    }
+
+    private fun wakeTv(index: Int) {
+        if (index !in profiles.indices) return
+        activeIndex = index
+        val tv = profiles[index]
+        val mac = tv.mac.trim()
+        val bytes = mac.split(":", "-").mapNotNull { it.toIntOrNull(16) }
+        if (bytes.size != 6) {
+            AlertDialog.Builder(this)
+                .setTitle("TV MAC address needed")
+                .setMessage("Wake-on-LAN needs this TV's known Wi-Fi MAC address. Check TV Settings if it ever needs to be corrected.")
+                .setPositiveButton("TV SETTINGS") { _, _ -> showTvSettings() }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return
+        }
+        val packet = ByteArray(102)
+        for (i in 0..5) packet[i] = 0xff.toByte()
+        for (i in 0 until 16) for (j in 0..5) packet[6 + i * 6 + j] = bytes[j].toByte()
+
+        setStatus("Connecting the watch to Wi-Fi…")
         Thread {
             try {
-                DatagramSocket().use { socket ->
-                    socket.broadcast = true
-                    repeat(5) {
-                        for (destination in destinations) {
-                            for (port in intArrayOf(9, 7)) {
-                                socket.send(DatagramPacket(packet, packet.size, destination, port))
-                            }
-                        }
-                        Thread.sleep(350)
-                    }
+                val network = awaitWatchWifi(20000)
+                if (network == null) {
+                    setStatus("Watch Wi-Fi is not connected. Open Wi-Fi settings and connect to your home network.")
+                    return@Thread
                 }
-                setStatus("Wake sent. Waiting up to 30 seconds for TV…")
+
+                setStatus("Sending wake signal to " + tv.name + "…")
+                val deadline = System.currentTimeMillis() + 90000
+                var nextPacketAt = 0L
+                var nextIdentityCheckAt = 0L
                 var ready = false
-                val deadline = System.currentTimeMillis() + 30000
                 while (System.currentTimeMillis() < deadline && !ready) {
-                    // Paired TVs are located by their saved webOS key. Before
-                    // first pairing there is no key yet, so probe the manually saved IP.
-                    val matched = try {
-                        if (tv.key.isNotBlank()) rediscoverProfileIp(index) else tv.ip.isNotBlank()
-                    } catch (_: Exception) { false }
-                    if (matched) {
-                        val currentIp = profiles[index].ip
-                        try {
-                            Socket().use { probe ->
-                                probe.connect(InetSocketAddress(currentIp, 3001), 900)
-                                ready = true
-                            }
-                        } catch (_: Exception) {}
+                    val now = System.currentTimeMillis()
+                    if (now >= nextPacketAt) {
+                        sendWakePackets(network, packet)
+                        nextPacketAt = now + 5000
                     }
-                    if (!ready) Thread.sleep(1500)
+
+                    if (now >= nextIdentityCheckAt) {
+                        if (tv.key.isNotBlank()) {
+                            // Once paired, the client key identifies the TV even if
+                            // DHCP changed its address while it was asleep.
+                            ready = rediscoverProfileIp(index)
+                        } else if (tv.ip.isNotBlank()) {
+                            ready = try {
+                                network.socketFactory.createSocket().use { probe ->
+                                    probe.connect(InetSocketAddress(tv.ip, 3001), 1000)
+                                    true
+                                }
+                            } catch (_: Exception) { false }
+                        }
+                        nextIdentityCheckAt = System.currentTimeMillis() + 8000
+                    }
+                    if (!ready) Thread.sleep(400)
                 }
+
                 if (ready) {
-                    // Port 3001 can start accepting TCP before webOS has finished
-                    // restoring its remote-control service from standby.
-                    Thread.sleep(5500)
-                    runOnUiThread { connectTo(index) }
+                    // Let webOS finish restoring SSAP after its network interface
+                    // starts responding, then authenticate with the saved key.
+                    Thread.sleep(2500)
+                    runOnUiThread {
+                        if (currentScreen == "home" || currentScreen == "connecting") connectTo(index)
+                    }
+                } else {
+                    setStatus("No response after 90 seconds. Confirm TV On With Mobile / Turn on via Wi-Fi is enabled and that this TV's Wi-Fi is connected.")
                 }
-                else setStatus("No response yet. Check TV On With Mobile / Turn on via Wi-Fi and the TV MAC address.")
             } catch (e: Exception) {
                 setStatus("Wake-up failed: " + (e.message ?: "network error"))
             }
